@@ -1,0 +1,135 @@
+"""Typed, fail-fast configuration (SESS-04).
+
+Two layers:
+
+* :class:`StateSettings` carries only the state directory and the paths derived from it
+  (D-06). It holds no credential, so tools that only touch local state (the allowlist
+  CLI) can load it without Telegram credentials.
+* :class:`Settings` adds the Telegram credentials and the log level.
+
+:func:`load_settings` turns a pydantic ``ValidationError`` into a :class:`ConfigError`
+whose text names environment variables only. It is built from the error location and
+message, never from the error ``input``, so a secret value cannot leak into it.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from pydantic import SecretStr, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from shaitan.db import DB_FILENAME
+
+LOCK_FILENAME = "shaitan.lock"
+# Telethon appends ".session" itself, so the session path carries no suffix.
+SESSION_BASENAME = "shaitan"
+
+
+class StateSettings(BaseSettings):
+    """Where local state lives. Credential-free by design."""
+
+    # env_ignore_empty: ``TG_API_HASH=`` (e.g. a copied .env.example) counts as unset.
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_ignore_empty=True,
+        extra="ignore",
+    )
+
+    # Dev default ./var; production sets /var/lib/shaitan-bot via the systemd unit (D-06).
+    state_dir: Path = Path("var")
+
+    @property
+    def db_path(self) -> Path:
+        return self.state_dir / DB_FILENAME
+
+    @property
+    def lock_path(self) -> Path:
+        return self.state_dir / LOCK_FILENAME
+
+    @property
+    def session_path(self) -> Path:
+        return self.state_dir / SESSION_BASENAME
+
+
+class Settings(StateSettings):
+    """Full service configuration."""
+
+    tg_api_id: int
+    tg_api_hash: SecretStr
+    # Needed only by login.py, never by the service.
+    tg_account_phone: str | None = None
+    log_level: str = "INFO"
+
+    @field_validator("log_level")
+    @classmethod
+    def _check_log_level(cls, value: str) -> str:
+        name = value.strip().upper()
+        if name not in logging.getLevelNamesMapping():
+            # Deliberately does not echo the value.
+            raise ValueError(
+                "must be a standard logging level name such as INFO or DEBUG"
+            )
+        return name
+
+
+class ConfigError(Exception):
+    """Configuration is missing or invalid. The text never contains a value."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing: list[str] | None = None,
+        invalid: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.missing: list[str] = list(missing or [])
+        self.invalid: list[str] = list(invalid or [])
+
+
+def _env_name(field_name: str) -> str:
+    return field_name.upper()
+
+
+def load_settings(
+    *, require_phone: bool = False, env_file: str | None = ".env"
+) -> Settings:
+    """Load :class:`Settings` or raise :class:`ConfigError` naming every bad variable."""
+    try:
+        settings = Settings(_env_file=env_file)
+    except ValidationError as exc:
+        missing: list[str] = []
+        invalid: list[str] = []
+        details: list[str] = []
+        # include_input=False: the offending value must never reach a message (Pitfall 12).
+        for err in exc.errors(
+            include_input=False, include_url=False, include_context=False
+        ):
+            loc = err.get("loc") or ()
+            name = _env_name(str(loc[0])) if loc else "settings"
+            if err["type"] == "missing":
+                if name not in missing:
+                    missing.append(name)
+            elif name not in invalid:
+                invalid.append(name)
+                details.append(f"{name} ({err['msg']})")
+        parts: list[str] = []
+        if missing:
+            parts.append(
+                f"Missing required environment value(s): {', '.join(missing)}. "
+                "Set them in the process environment or in .env."
+            )
+        if invalid:
+            parts.append(f"Invalid environment value(s): {', '.join(details)}.")
+        raise ConfigError(" ".join(parts), missing=missing, invalid=invalid) from None
+
+    if require_phone and not settings.tg_account_phone:
+        raise ConfigError(
+            "Missing required environment value(s): TG_ACCOUNT_PHONE. "
+            "Set them in the process environment or in .env.",
+            missing=["TG_ACCOUNT_PHONE"],
+        )
+    return settings
