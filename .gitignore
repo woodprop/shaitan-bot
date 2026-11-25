@@ -1,1 +1,16 @@
 .planning/
+
+# Secrets and local state (SESS-03, T-01-01)
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+sheets-sa.json
+var/
+
+# Tooling caches
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
