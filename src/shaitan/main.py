@@ -57,7 +57,11 @@ def _install_signal_handlers(client: Any) -> Callable[[], None]:
 
     def _request_stop(sig: signal.Signals) -> None:
         log.info("received %s; disconnecting", sig.name)
-        task = loop.create_task(client.disconnect())
+        # Telethon's disconnect() is a plain def that returns an asyncio.shield(...) Future,
+        # not a coroutine. loop.create_task() only accepts coroutines and would raise
+        # TypeError. asyncio.ensure_future() accepts either. Tests used async def fakes and
+        # hid this against the real client on every SIGTERM/SIGINT.
+        task = asyncio.ensure_future(client.disconnect())
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 

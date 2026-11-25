@@ -385,3 +385,51 @@ async def test_signal_handler_registration_failure_is_tolerated(
 
     code = await run_service(settings, client_factory=_factory(FakeClient()))
     assert code == EXIT_OK
+
+
+async def test_request_stop_handles_future_returning_disconnect(monkeypatch):
+    """Regression for CR-01: real Telethon ``disconnect()`` returns an ``asyncio.Future``.
+
+    Before the fix, ``loop.create_task(client.disconnect())`` raised ``TypeError`` on
+    every SIGTERM/SIGINT because ``create_task`` only accepts coroutines. The signal
+    callback then logged "Exception in callback _request_stop" with a traceback and
+    broke runbook HC-1. The fake clients in this file all use ``async def disconnect``
+    (coroutines) and hid the bug. Run on every platform — no real signal needed.
+    """
+
+    class FutureReturningClient:
+        """Mirrors Telethon 1.46's ``TelegramClient.disconnect`` signature."""
+
+        def __init__(self) -> None:
+            self.disconnect_calls = 0
+
+        def disconnect(self):
+            self.disconnect_calls += 1
+            fut: asyncio.Future[None] = asyncio.get_event_loop().create_future()
+            fut.set_result(None)
+            return asyncio.shield(fut)
+
+    client = FutureReturningClient()
+    loop = asyncio.get_running_loop()
+    recorded: list[Any] = []
+
+    def record(sig, callback, *args):
+        recorded.append((sig, callback, args))
+
+    monkeypatch.setattr(loop, "add_signal_handler", record)
+    remove = main_module._install_signal_handlers(client)
+    assert len(recorded) == 2  # SIGTERM + SIGINT recorded
+
+    # Invoke the recorded callback exactly as asyncio would — would raise TypeError
+    # on the pre-fix code path.
+    _sig, callback, args = recorded[0]
+    callback(*args)
+    # Let the created task run so the Future is awaited and done-callbacks fire.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert client.disconnect_calls == 1
+
+    # remove() iterates installed handlers; make it a no-op here since we never
+    # actually registered.
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: None)
+    remove()
