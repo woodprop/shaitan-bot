@@ -39,7 +39,7 @@ decide whether to reach out.
 | SQLite | **aiosqlite 0.22.x + raw SQL**, `PRAGMA user_version` migrations, no ORM | Five or six small tables; an ORM adds more code than the schema |
 | Admin bot | **aiogram 3.33.x** | Asyncio-native, shares one event loop with Telethon, has FSM for multi-step dialogs |
 | Config/secrets | **pydantic-settings 2.16.x** + root-owned env file loaded by systemd | Typed config, no secrets in repo, no extra secret manager |
-| Logging | **stdlib `logging` to stdout**, captured by journald | Zero deps; journald already handles rotation and retention |
+| Logging | **stdlib `logging` to stderr; stdout reserved for structured data (JSON lines)**, both captured by journald | Zero deps; journald captures both streams; stdout stays a pure data channel for downstream consumers |
 | Supervision | **systemd unit** (not Docker) | Single process on a single host; `Restart=always` plus `enable` survives reboots |
 | Runtime | **Python 3.14** (floor 3.11), managed with **uv** | 3.14 is on the bugfix branch; every pinned library supports 3.11+ |
 
@@ -130,6 +130,7 @@ decide whether to reach out.
 
 ## Logging
 
+- **Streams split by role.** `stdout` is reserved for structured data — one JSON line per record, UTF-8, no pretty-printing — so downstream consumers (fixtures, the Phase 1 output checker, later tooling) can read it without parsing around log noise. `stderr` carries all `logging` module output. `journald` captures both streams, so no information is lost. Ratified 2026-11-23 during Phase 1 planning (replaces the earlier "logging to stdout" wording, which predated the JSON-lines ingest contract).
 - Format as `ts level logger msg key=value`. Keep the formatter in one module.
 - Set `telethon` logger to WARNING. Keep `shaitan` at INFO. Make DEBUG a config switch.
 - Log message IDs, chat IDs and rule IDs at INFO. Do not log full message bodies at INFO. Lead text is business data, and logs sit on the VPS indefinitely unless journald is capped.
