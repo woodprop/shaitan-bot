@@ -82,7 +82,8 @@ def test_held_lock_exits_3_and_holder_survives(run_check, tmp_path, lock_holder)
     ).exists()  # refused before touching the database
 
 
-def test_missing_mode_flag_is_a_usage_error(tmp_path, child_env):
+def test_no_flag_runs_live_mode_and_validates_config_first(tmp_path, child_env):
+    """Without --check the live service starts; a bad configuration still stops it at exit 2."""
     result = subprocess.run(
         [sys.executable, "-m", "shaitan.main"],
         cwd=tmp_path,
@@ -93,4 +94,6 @@ def test_missing_mode_flag_is_a_usage_error(tmp_path, child_env):
         timeout=60,
     )
     assert result.returncode == 2
-    assert "--check" in result.stderr
+    assert "TG_API_ID" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert result.stdout == ""

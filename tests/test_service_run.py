@@ -1,0 +1,387 @@
+"""``run_service`` end to end against a fake Telethon client (no network)."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import io
+import json
+import logging
+import os
+import signal
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import shaitan.main as main_module
+import shaitan.session as session_module
+from shaitan.db import add_chat, open_db
+from shaitan.ingest import emit
+from shaitan.main import EXIT_NOT_AUTHORIZED, EXIT_OK, run_service
+from shaitan.session import acquire_lock, session_file
+
+ALLOWED_CHAT = -1001234567890
+FOREIGN_CHAT = -1009999999999
+
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="POSIX permission and signal semantics"
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_umask():
+    """run_service sets a process-wide umask; never leak it into other tests."""
+    previous = os.umask(0)
+    os.umask(previous)
+    yield
+    os.umask(previous)
+
+
+class FakeClient:
+    """The Telegram boundary, minus everything the service must never touch.
+
+    There is deliberately no ``start`` and no send/join/read-ack method: accessing one
+    raises ``AttributeError`` and fails the test.
+    """
+
+    def __init__(
+        self,
+        *,
+        authorized: bool = True,
+        events: list[Any] | None = None,
+        create_on_connect: Path | None = None,
+    ) -> None:
+        self.calls: list[str] = []
+        self.handlers: list[tuple[Any, Any]] = []
+        self.mode_after_connect: int | None = None
+        self._authorized = authorized
+        self._events = list(events or [])
+        self._create_on_connect = create_on_connect
+
+    def add_event_handler(self, callback, builder) -> None:
+        self.calls.append("add_event_handler")
+        self.handlers.append((callback, builder))
+
+    async def connect(self) -> None:
+        self.calls.append("connect")
+        if self._create_on_connect is not None:
+            # Plain open(): default creation mode, honours the process umask, like
+            # Telethon's sqlite session file.
+            path = self._create_on_connect
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "wb"):  # noqa: ASYNC230 - mimics sync sqlite file creation
+                pass
+            self.mode_after_connect = stat.S_IMODE(os.stat(path).st_mode)
+
+    async def is_user_authorized(self) -> bool:
+        self.calls.append("is_user_authorized")
+        return self._authorized
+
+    async def run_until_disconnected(self) -> None:
+        self.calls.append("run_until_disconnected")
+        for callback, _builder in self.handlers:
+            for event in self._events:
+                await callback(event)
+
+    async def disconnect(self) -> None:
+        self.calls.append("disconnect")
+
+
+class WaitingClient(FakeClient):
+    """Blocks in ``run_until_disconnected`` until ``disconnect`` is called."""
+
+    def __init__(self, *, on_running=None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._stop = asyncio.Event()
+        self._on_running = on_running
+
+    async def run_until_disconnected(self) -> None:
+        self.calls.append("run_until_disconnected")
+        if self._on_running is not None:
+            self._on_running()
+        await self._stop.wait()
+
+    async def disconnect(self) -> None:
+        await super().disconnect()
+        self._stop.set()
+
+
+async def _seed_allowlist(settings, *chat_ids: int) -> None:
+    conn = await open_db(settings.db_path)
+    try:
+        for chat_id in chat_ids:
+            await add_chat(conn, chat_id, f"Chat {chat_id}", None)
+    finally:
+        await conn.close()
+
+
+def _factory(client):
+    def factory(settings):
+        return client
+
+    return factory
+
+
+async def test_authorized_run_streams_allowlisted_events_in_order(
+    settings_factory, make_event, capsys
+):
+    settings = settings_factory()
+    await _seed_allowlist(settings, ALLOWED_CHAT)
+    events = [make_event(ALLOWED_CHAT, i, f"message {i}") for i in range(1, 6)]
+    events.insert(3, make_event(FOREIGN_CHAT, 99, "foreign"))
+    client = FakeClient(events=events)
+
+    code = await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    assert code == EXIT_OK
+    lines = capsys.readouterr().out.splitlines()
+    records = [json.loads(line) for line in lines]
+    assert [r["message_id"] for r in records] == [1, 2, 3, 4, 5]
+    assert all(r["chat_id"] == ALLOWED_CHAT for r in records)
+    assert client.calls == [
+        "connect",
+        "is_user_authorized",
+        "add_event_handler",
+        "run_until_disconnected",
+        "disconnect",
+    ]
+
+
+async def test_unauthorized_exits_4_without_handler(settings_factory, caplog, capsys):
+    settings = settings_factory()
+    await _seed_allowlist(settings, ALLOWED_CHAT)
+    client = FakeClient(authorized=False)
+    caplog.set_level(logging.INFO, logger="shaitan")
+
+    code = await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    assert code == EXIT_NOT_AUTHORIZED == 4
+    assert client.handlers == []
+    assert "login.py" in caplog.text
+    assert "0123456789abcdef" not in caplog.text  # api_hash never logged
+    assert client.calls[-1] == "disconnect"
+    assert "run_until_disconnected" not in client.calls
+    assert "add_event_handler" not in client.calls
+    assert capsys.readouterr().out == ""
+
+
+def test_lock_is_releasable_after_main_returns(
+    settings_factory, clean_env, tmp_path, monkeypatch
+):
+    settings = settings_factory()
+    seen: list[Any] = []
+
+    async def fake_run_service(received_settings):
+        seen.append(received_settings)
+        return EXIT_NOT_AUTHORIZED
+
+    clean_env.setenv("TG_API_ID", "12345")
+    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
+    clean_env.setenv("STATE_DIR", str(settings.state_dir))
+    clean_env.chdir(tmp_path)  # no .env here
+    monkeypatch.setattr(main_module, "run_service", fake_run_service)
+    monkeypatch.setattr(main_module, "setup_logging", lambda level: None)
+
+    assert main_module.main([]) == EXIT_NOT_AUTHORIZED
+    assert len(seen) == 1
+
+    lock = acquire_lock(settings.lock_path)  # raises LockHeldError if still held
+    lock.release()
+
+
+def test_keyboard_interrupt_returns_ok_and_releases_lock(
+    settings_factory, clean_env, tmp_path, monkeypatch, capsys
+):
+    settings = settings_factory()
+
+    async def interrupted(_settings):
+        raise KeyboardInterrupt
+
+    clean_env.setenv("TG_API_ID", "12345")
+    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
+    clean_env.setenv("STATE_DIR", str(settings.state_dir))
+    clean_env.chdir(tmp_path)
+    monkeypatch.setattr(main_module, "run_service", interrupted)
+    monkeypatch.setattr(main_module, "setup_logging", lambda level: None)
+
+    assert main_module.main([]) == EXIT_OK
+    assert "Traceback" not in capsys.readouterr().err
+    acquire_lock(settings.lock_path).release()
+
+
+def test_client_factory_defaults_to_make_client():
+    default = inspect.signature(run_service).parameters["client_factory"].default
+    assert default is session_module.make_client
+
+
+async def test_empty_allowlist_warns_but_runs(
+    settings_factory, caplog, capsys, make_event
+):
+    settings = settings_factory()
+    client = FakeClient(events=[make_event(ALLOWED_CHAT, 1, "nobody listens")])
+    caplog.set_level(logging.INFO, logger="shaitan")
+
+    code = await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    assert code == EXIT_OK
+    assert any(
+        r.levelno == logging.WARNING and "allowlist is empty" in r.getMessage()
+        for r in caplog.records
+    )
+    assert "service ready chats=0" in caplog.text
+    assert "run_until_disconnected" in client.calls
+    assert capsys.readouterr().out == ""
+
+
+async def test_ready_log_carries_count_not_text(
+    settings_factory, caplog, make_event, capsys
+):
+    settings = settings_factory()
+    await _seed_allowlist(settings, ALLOWED_CHAT)
+    client = FakeClient(events=[make_event(ALLOWED_CHAT, 1, "secret lead text")])
+    caplog.set_level(logging.INFO, logger="shaitan")
+
+    await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    assert "service ready chats=1" in caplog.text
+    assert "secret lead text" not in caplog.text
+    capsys.readouterr()
+
+
+async def test_client_disconnected_when_run_raises(settings_factory):
+    settings = settings_factory()
+
+    class Boom(FakeClient):
+        async def run_until_disconnected(self) -> None:
+            self.calls.append("run_until_disconnected")
+            raise RuntimeError("boom")
+
+    client = Boom()
+    with pytest.raises(RuntimeError, match="boom"):
+        await run_service(
+            settings, client_factory=_factory(client), install_signal_handlers=False
+        )
+    assert client.calls[-1] == "disconnect"
+
+
+async def test_cyrillic_text_round_trips(settings_factory, make_event, capsys):
+    settings = settings_factory()
+    await _seed_allowlist(settings, ALLOWED_CHAT)
+    text = "Нужен сайт для бизнеса, кто делает?"
+    client = FakeClient(events=[make_event(ALLOWED_CHAT, 1, text)])
+
+    await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    out = capsys.readouterr().out
+    assert text in out  # ensure_ascii=False: raw Cyrillic, not \u escapes
+    assert json.loads(out.splitlines()[0])["text"] == text
+
+
+def test_main_reconfigures_stdout_to_utf8(
+    settings_factory, clean_env, tmp_path, monkeypatch
+):
+    """An ascii console must not raise UnicodeEncodeError on Cyrillic JSON lines."""
+    settings = settings_factory()
+    raw = io.BytesIO()
+    ascii_stdout = io.TextIOWrapper(
+        raw, encoding="ascii", errors="strict", newline="\n"
+    )
+
+    async def fake_run_service(_settings):
+        emit({"text": "Привет"})
+        return EXIT_OK
+
+    clean_env.setenv("TG_API_ID", "12345")
+    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
+    clean_env.setenv("STATE_DIR", str(settings.state_dir))
+    clean_env.chdir(tmp_path)
+    monkeypatch.setattr(sys, "stdout", ascii_stdout)
+    monkeypatch.setattr(main_module, "run_service", fake_run_service)
+    monkeypatch.setattr(main_module, "setup_logging", lambda level: None)
+
+    assert main_module.main([]) == EXIT_OK
+    ascii_stdout.flush()
+    assert raw.getvalue().decode("utf-8") == '{"text": "Привет"}\n'
+
+
+@posix_only
+async def test_unauthorized_path_creates_session_file_owner_only(settings_factory):
+    settings = settings_factory()
+    os.umask(0o022)  # the loose case: inherited umask would give 0o644
+    masks: list[int] = []
+
+    session = session_file(settings)
+    client = FakeClient(authorized=False, create_on_connect=session)
+
+    def factory(received):
+        previous = os.umask(0o077)
+        os.umask(previous)
+        masks.append(previous)
+        return client
+
+    code = await run_service(
+        settings, client_factory=factory, install_signal_handlers=False
+    )
+
+    assert code == EXIT_NOT_AUTHORIZED
+    assert masks == [0o077]
+    assert client.mode_after_connect == 0o600
+    assert stat.S_IMODE(os.stat(session).st_mode) == 0o600
+
+
+@posix_only
+async def test_preexisting_loose_session_file_is_repaired(settings_factory):
+    settings = settings_factory()
+    session = session_file(settings)
+    session.parent.mkdir(parents=True, exist_ok=True)
+    session.write_bytes(b"")
+    os.chmod(session, 0o644)
+
+    code = await run_service(
+        settings, client_factory=_factory(FakeClient()), install_signal_handlers=False
+    )
+
+    assert code == EXIT_OK
+    assert stat.S_IMODE(os.stat(session).st_mode) == 0o600
+
+
+@posix_only
+async def test_sigterm_disconnects_and_returns_zero(settings_factory):
+    settings = settings_factory()
+    client = WaitingClient(on_running=lambda: os.kill(os.getpid(), signal.SIGTERM))
+
+    code = await asyncio.wait_for(
+        run_service(settings, client_factory=_factory(client)), timeout=20
+    )
+
+    assert code == EXIT_OK
+    assert "disconnect" in client.calls
+
+
+async def test_signal_handler_registration_failure_is_tolerated(
+    settings_factory, monkeypatch
+):
+    """Windows loops raise NotImplementedError from add_signal_handler; the run goes on."""
+    settings = settings_factory()
+    loop = asyncio.get_running_loop()
+
+    def unsupported(*args, **kwargs):
+        raise NotImplementedError
+
+    monkeypatch.setattr(loop, "add_signal_handler", unsupported)
+
+    code = await run_service(settings, client_factory=_factory(FakeClient()))
+    assert code == EXIT_OK
