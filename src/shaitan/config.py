@@ -26,6 +26,28 @@ LOCK_FILENAME = "shaitan.lock"
 # Telethon appends ".session" itself, so the session path carries no suffix.
 SESSION_BASENAME = "shaitan"
 
+# Client identity sent to Telegram in every init request (SESS-05).
+#
+# PINNED FOREVER (D-11, D-13). Telegram binds these strings to the account's session
+# metadata; rotating them later shows up as a new client and can look like a session
+# takeover. Never edit them to track Telegram Desktop releases. They are plain module
+# constants on purpose: not Settings fields and never read from the environment (D-12).
+# tests/test_device_pins.py repeats the same literals so an accidental edit fails.
+DEVICE_MODEL = "Desktop"
+SYSTEM_VERSION = "Windows 10"
+APP_VERSION = "7.4.6 x64"
+LANG_CODE = "ru"
+SYSTEM_LANG_CODE = "ru"
+
+
+def device_summary() -> str:
+    """The pinned identity as one display line (never contains a secret)."""
+    return (
+        f"device_model={DEVICE_MODEL!r} system_version={SYSTEM_VERSION!r} "
+        f"app_version={APP_VERSION!r} lang_code={LANG_CODE!r} "
+        f"system_lang_code={SYSTEM_LANG_CODE!r}"
+    )
+
 
 class StateSettings(BaseSettings):
     """Where local state lives. Credential-free by design."""
