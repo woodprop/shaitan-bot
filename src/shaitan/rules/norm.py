@@ -13,8 +13,9 @@ import re
 import unicodedata
 
 # Cyrillic capital Yo (U+0401) and small yo (U+0451) both map to small ie (U+0435).
-# Written as escapes so the source cannot silently hold a Latin look-alike.
-_YO_TO_IE = {0x0401: "е", 0x0451: "е"}
+# Built from code points so the source cannot silently hold a Latin look-alike.
+_CYRILLIC_IE = chr(0x0435)
+_YO_TO_IE = {0x0401: _CYRILLIC_IE, 0x0451: _CYRILLIC_IE}
 
 # Format characters (zero-width, bidi controls, soft hyphen, BOM) and non-spacing
 # marks (combining stress marks) never belong to a token.
