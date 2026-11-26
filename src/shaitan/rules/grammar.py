@@ -57,9 +57,7 @@ def _validate(raw: str, min_len: int) -> PatternSpec:
     text = normalize(raw).strip()
 
     if not text:
-        raise GrammarError(
-            "empty", "The pattern is empty. Enter a word or a phrase."
-        )
+        raise GrammarError("empty", "The pattern is empty. Enter a word or a phrase.")
     if "?" in text:
         raise GrammarError(
             "glob_question",
