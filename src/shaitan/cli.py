@@ -1,12 +1,22 @@
-"""Operator CLI for the chat allowlist (D-05).
+"""Operator CLI for the chat allowlist (D-05) and the rule tables (RULE-03 to RULE-06).
 
     python -m shaitan.cli chats add <chat> [--title TITLE] [--username USERNAME]
     python -m shaitan.cli chats list
+    python -m shaitan.cli niches add <name>
+    python -m shaitan.cli niches list
+    python -m shaitan.cli keywords add <niche> <pattern>
+    python -m shaitan.cli keywords list [--niche <niche>]
 
 The allowlist stores *marked* chat ids only, the form ``event.chat_id`` yields, so a
 wrong id is rejected here instead of silently matching nothing at ingest time
 (Pitfall 6). The CLI uses :class:`StateSettings` (never ``Settings``), so it needs no
 Telegram credentials (D-06). Exit codes: 0 success, 2 invalid input.
+
+A niche is addressed by id or by name. Keywords go through the shared grammar validator
+with the configured minimum length, so the CLI and the future admin bot cannot drift.
+Interactive output (tab-separated rows and one-line confirmations on stdout, errors on
+stderr) follows the Phase 1 ``chats`` precedent: this is an operator tool, not a data
+channel. A pattern that starts with ``-`` is passed after ``--``.
 """
 
 from __future__ import annotations
@@ -14,11 +24,26 @@ from __future__ import annotations
 import argparse
 import asyncio
 import re
+import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from typing import TypeVar
+
+import aiosqlite
+from pydantic import ValidationError
 
 from shaitan.config import StateSettings
-from shaitan.db import add_chat, list_chats, open_db
+from shaitan.db import (
+    add_chat,
+    add_keyword,
+    add_niche,
+    find_niche_id,
+    list_chats,
+    list_keywords,
+    list_niches,
+    open_db,
+)
+from shaitan.rules.grammar import GrammarError, PatternSpec, validate_keyword
 
 # SQLite INTEGER PRIMARY KEY is a signed 64-bit value.
 _MAX_ID_MAGNITUDE = 2**63 - 1
@@ -32,6 +57,19 @@ _PUBLIC_LINK_RE = re.compile(
     r"(?:https?://)?(?:www\.)?t\.me/\S+", re.ASCII | re.IGNORECASE
 )
 _USERNAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{4,31}", re.ASCII)
+_DIGITS_RE = re.compile(r"[0-9]+", re.ASCII)
+
+_MAX_NICHE_NAME_LEN = 64
+
+T = TypeVar("T")
+
+
+class _CliError(Exception):
+    """A rejected command: every message is printed as ``error: <message>``; exit code 2."""
+
+    def __init__(self, *messages: str) -> None:
+        super().__init__(messages[0] if messages else "")
+        self.messages = messages
 
 
 class ChatIdError(ValueError):
@@ -98,7 +136,8 @@ def _normalize_username(raw: str | None) -> str | None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m shaitan.cli", description="Manage the Shaitan chat allowlist."
+        prog="python -m shaitan.cli",
+        description="Manage the Shaitan chat allowlist, niches and matching rules.",
     )
     groups = parser.add_subparsers(dest="group", required=True)
 
@@ -109,8 +148,38 @@ def _build_parser() -> argparse.ArgumentParser:
     add.add_argument("chat", help="marked chat id (-100...) or t.me/c/<id>/... link")
     add.add_argument("--title", help="human-readable chat title")
     add.add_argument("--username", help="public username, with or without @")
+    add.set_defaults(handler=_cmd_chats_add)
 
-    actions.add_parser("list", help="print the allowlist, one tab-separated row per chat")
+    listing = actions.add_parser(
+        "list", help="print the allowlist, one tab-separated row per chat"
+    )
+    listing.set_defaults(handler=_cmd_chats_list)
+
+    niches = groups.add_parser("niches", help="niches (lead categories)")
+    actions = niches.add_subparsers(dest="action", required=True)
+    add = actions.add_parser("add", help="create a niche")
+    add.add_argument("name", help="niche name (not purely digits, at most 64 characters)")
+    add.set_defaults(handler=_cmd_niches_add)
+    listing = actions.add_parser(
+        "list", help="print the niches, one tab-separated row each"
+    )
+    listing.set_defaults(handler=_cmd_niches_list)
+
+    keywords = groups.add_parser("keywords", help="niche keywords")
+    actions = keywords.add_subparsers(dest="action", required=True)
+    add = actions.add_parser(
+        "add",
+        help="add a keyword: a word, a word* prefix, or a multi-word phrase",
+        description="Add a keyword. Put -- before a pattern that starts with '-'.",
+    )
+    add.add_argument("niche", help="niche id or name")
+    add.add_argument("pattern", help="word, word* or an exact phrase")
+    add.set_defaults(handler=_cmd_keywords_add)
+    listing = actions.add_parser(
+        "list", help="print keywords, one tab-separated row each"
+    )
+    listing.add_argument("--niche", help="only this niche (id or name)")
+    listing.set_defaults(handler=_cmd_keywords_list)
     return parser
 
 
@@ -118,7 +187,66 @@ def _tsv_field(value: object) -> str:
     """Render a column; tabs and line breaks inside titles must not break the row shape."""
     if value is None:
         return ""
-    return " ".join(str(value).replace("	", " ").splitlines())
+    return " ".join(str(value).replace("\t", " ").splitlines())
+
+
+def _tsv(*values: object) -> str:
+    return "\t".join(_tsv_field(v) for v in values)
+
+
+def _flag(value: bool) -> int:
+    return 1 if value else 0
+
+
+def _load_settings() -> StateSettings:
+    """Build settings per call; a bad variable is named, its value is never echoed."""
+    try:
+        return StateSettings()
+    except ValidationError as exc:
+        names = sorted(
+            {
+                str(err["loc"][0]).upper()
+                for err in exc.errors(include_input=False)
+                if err["loc"]
+            }
+        )
+        raise _CliError(f"invalid configuration value(s): {', '.join(names)}") from None
+
+
+def _with_db(
+    settings: StateSettings, work: Callable[[aiosqlite.Connection], Awaitable[T]]
+) -> T:
+    """Run ``work`` on a fresh connection to the state database, then close it."""
+
+    async def runner() -> T:
+        conn = await open_db(settings.db_path)
+        try:
+            return await work(conn)
+        finally:
+            await conn.close()
+
+    return asyncio.run(runner())
+
+
+def _validate_pattern(
+    validator: Callable[..., PatternSpec], raw: str, min_len: int
+) -> PatternSpec:
+    """Run the shared grammar validator with the configured minimum length."""
+    try:
+        return validator(raw, min_len=min_len)
+    except GrammarError as exc:
+        raise _CliError(f"{exc.code}: {exc}") from None
+
+
+def _is_unique_violation(exc: sqlite3.IntegrityError) -> bool:
+    return "UNIQUE" in str(exc)
+
+
+async def _resolve_niche(conn: aiosqlite.Connection, ref: str) -> int:
+    niche_id = await find_niche_id(conn, ref)
+    if niche_id is None:
+        raise _CliError(f"unknown niche {ref!r}; create it with: niches add <name>")
+    return niche_id
 
 
 async def _chats_add(
@@ -146,12 +274,103 @@ async def _chats_list() -> list[str]:
         chats = await list_chats(conn)
     finally:
         await conn.close()
-    return [
-        "\t".join(
-            _tsv_field(v) for v in (c.id, c.title, c.username, c.added_at)
-        )
-        for c in chats
-    ]
+    return [_tsv(c.id, c.title, c.username, c.added_at) for c in chats]
+
+
+def _cmd_chats_add(args: argparse.Namespace) -> int:
+    try:
+        chat_id = normalize_chat_id(args.chat)
+        username = _normalize_username(args.username)
+    except ChatIdError as exc:
+        raise _CliError(str(exc)) from None
+    title = asyncio.run(_chats_add(chat_id, args.title, username))
+    print(f"added chat id={chat_id} title={_tsv_field(title)}")
+    return 0
+
+
+def _cmd_chats_list(args: argparse.Namespace) -> int:
+    for line in asyncio.run(_chats_list()):
+        print(line)
+    return 0
+
+
+def _cmd_niches_add(args: argparse.Namespace) -> int:
+    name = args.name.strip()
+    if not name:
+        raise _CliError("niche name is empty")
+    if len(name) > _MAX_NICHE_NAME_LEN:
+        raise _CliError(f"niche name is longer than {_MAX_NICHE_NAME_LEN} characters")
+    if _DIGITS_RE.fullmatch(name):
+        raise _CliError("niche name must not be purely digits: digits are read as an id")
+
+    async def work(conn: aiosqlite.Connection) -> int:
+        try:
+            return await add_niche(conn, name)
+        except sqlite3.IntegrityError as exc:
+            if _is_unique_violation(exc):
+                raise _CliError(f"niche {name!r} already exists") from None
+            raise
+
+    niche_id = _with_db(_load_settings(), work)
+    print(f"added niche id={niche_id} name={_tsv_field(name)}")
+    return 0
+
+
+def _cmd_niches_list(args: argparse.Namespace) -> int:
+    for niche in _with_db(_load_settings(), list_niches):
+        print(_tsv(niche.id, niche.name, niche.created_at))
+    return 0
+
+
+def _cmd_keywords_add(args: argparse.Namespace) -> int:
+    settings = _load_settings()
+    spec = _validate_pattern(validate_keyword, args.pattern, settings.rules_min_kw_len)
+
+    async def work(conn: aiosqlite.Connection) -> tuple[int, int]:
+        niche_id = await _resolve_niche(conn, args.niche)
+        try:
+            row_id = await add_keyword(
+                conn,
+                niche_id,
+                spec.pattern_raw,
+                spec.pattern_normalized,
+                spec.is_prefix,
+                spec.is_phrase,
+            )
+        except sqlite3.IntegrityError as exc:
+            if _is_unique_violation(exc):
+                raise _CliError("keyword already exists") from None
+            raise
+        return row_id, niche_id
+
+    row_id, niche_id = _with_db(settings, work)
+    print(
+        f"added keyword id={row_id} niche={niche_id} "
+        f"pattern={_tsv_field(spec.pattern_normalized)} "
+        f"prefix={_flag(spec.is_prefix)} phrase={_flag(spec.is_phrase)}"
+    )
+    return 0
+
+
+def _cmd_keywords_list(args: argparse.Namespace) -> int:
+    async def work(conn: aiosqlite.Connection) -> list[str]:
+        niche_id = None if args.niche is None else await _resolve_niche(conn, args.niche)
+        return [
+            _tsv(
+                k.id,
+                k.niche_id,
+                k.pattern_raw,
+                k.pattern_normalized,
+                _flag(k.is_prefix),
+                _flag(k.is_phrase),
+                k.created_at,
+            )
+            for k in await list_keywords(conn, niche_id)
+        ]
+
+    for line in _with_db(_load_settings(), work):
+        print(line)
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -161,20 +380,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:  # argparse exits with 2 on usage errors
         return exc.code if isinstance(exc.code, int) else 2
 
-    if args.action == "add":
-        try:
-            chat_id = normalize_chat_id(args.chat)
-            username = _normalize_username(args.username)
-        except ChatIdError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        title = asyncio.run(_chats_add(chat_id, args.title, username))
-        print(f"added chat id={chat_id} title={_tsv_field(title)}")
-        return 0
-
-    for line in asyncio.run(_chats_list()):
-        print(line)
-    return 0
+    try:
+        return args.handler(args)
+    except _CliError as exc:
+        for message in exc.messages:
+            print(f"error: {message}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

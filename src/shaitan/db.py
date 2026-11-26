@@ -1,4 +1,5 @@
-"""SQLite state layer: connection setup, ``PRAGMA user_version`` migrations, chat allowlist.
+"""SQLite state layer: connection setup, ``PRAGMA user_version`` migrations, chat allowlist,
+niches, chat-to-niche mappings and the keyword, stop-word and regex rule tables.
 
 Raw SQL on aiosqlite, no ORM (D-04). The application owns exactly one connection,
 opened through :func:`open_db`.
@@ -100,6 +101,24 @@ class Chat:
     added_at: str
 
 
+@dataclass(frozen=True)
+class NicheRecord:
+    id: int
+    name: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class KeywordRecord:
+    id: int
+    niche_id: int
+    pattern_raw: str
+    pattern_normalized: str
+    is_prefix: bool
+    is_phrase: bool
+    created_at: str
+
+
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -173,3 +192,88 @@ async def list_chats(conn: aiosqlite.Connection) -> list[Chat]:
 async def load_allowlist(conn: aiosqlite.Connection) -> dict[int, Chat]:
     """Return the allowlist keyed by marked chat id (the form ``event.chat_id`` yields)."""
     return {chat.id: chat for chat in await list_chats(conn)}
+
+
+# Rule helpers. They take primitives, so this module never imports ``shaitan.rules``;
+# callers validate through the shared grammar and lint first. Every write commits.
+# A UNIQUE or FOREIGN KEY violation propagates as ``sqlite3.IntegrityError``.
+
+# SQLite INTEGER PRIMARY KEY is a signed 64-bit value.
+_MAX_ROW_ID = 2**63 - 1
+
+
+async def add_niche(conn: aiosqlite.Connection, name: str) -> int:
+    cur = await conn.execute(
+        "INSERT INTO niches (name, created_at) VALUES (?, ?)", (name, _utc_now_iso())
+    )
+    row_id = cur.lastrowid
+    await conn.commit()
+    assert row_id is not None
+    return row_id
+
+
+async def list_niches(conn: aiosqlite.Connection) -> list[NicheRecord]:
+    async with conn.execute(
+        "SELECT id, name, created_at FROM niches ORDER BY id"
+    ) as cur:
+        rows = await cur.fetchall()
+    return [NicheRecord(*row) for row in rows]
+
+
+async def find_niche_id(conn: aiosqlite.Connection, ref: str) -> int | None:
+    """Resolve a niche reference: an ASCII-digits-only ref is an id, anything else a name."""
+    ref = ref.strip()
+    if ref.isascii() and ref.isdigit():
+        row_id = int(ref)
+        if row_id > _MAX_ROW_ID:
+            return None
+        query, param = "SELECT id FROM niches WHERE id = ?", row_id
+    else:
+        query, param = "SELECT id FROM niches WHERE name = ?", ref
+    async with conn.execute(query, (param,)) as cur:
+        row = await cur.fetchone()
+    return int(row[0]) if row else None
+
+
+async def add_keyword(
+    conn: aiosqlite.Connection,
+    niche_id: int,
+    pattern_raw: str,
+    pattern_normalized: str,
+    is_prefix: bool,
+    is_phrase: bool,
+) -> int:
+    cur = await conn.execute(
+        "INSERT INTO keywords (niche_id, pattern_raw, pattern_normalized, is_prefix, "
+        "is_phrase, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            niche_id,
+            pattern_raw,
+            pattern_normalized,
+            int(is_prefix),
+            int(is_phrase),
+            _utc_now_iso(),
+        ),
+    )
+    row_id = cur.lastrowid
+    await conn.commit()
+    assert row_id is not None
+    return row_id
+
+
+async def list_keywords(
+    conn: aiosqlite.Connection, niche_id: int | None = None
+) -> list[KeywordRecord]:
+    query = (
+        "SELECT id, niche_id, pattern_raw, pattern_normalized, is_prefix, is_phrase, "
+        "created_at FROM keywords"
+    )
+    params: tuple[int, ...] = ()
+    if niche_id is not None:
+        query += " WHERE niche_id = ?"
+        params = (niche_id,)
+    async with conn.execute(query + " ORDER BY id", params) as cur:
+        rows = await cur.fetchall()
+    return [
+        KeywordRecord(r[0], r[1], r[2], r[3], bool(r[4]), bool(r[5]), r[6]) for r in rows
+    ]
