@@ -29,11 +29,24 @@ Reason l choice. CONTEXT leaves the exact check to the planner. Messages are
 normalized (NFKC, casefold, yo-to-ie, ``Cf``/``Mn`` stripped) before matching, so a
 regex source containing full-width letters, zero-width or soft-hyphen characters,
 combining marks or compatibility forms such as the numero sign can never match and
-would silently lose leads. The check compares the raw source, casefolded with the two
-yo letters mapped to ie, against ``normalize(raw)``. Case and yo are deliberately
-exempt: the engine compiles with IGNORECASE (D-22) and rewrites yo at compile time
-(D-16, A10), so a literal reading that rejected every upper-case literal would orphan
-valid rules such as ``САЙТ``. The source is only compared, never modified.
+would silently lose leads. Two checks feed the one code. The first compares the raw
+source, casefolded with the two yo letters mapped to ie, against ``normalize(raw)``.
+Case and yo are deliberately exempt: the engine compiles with IGNORECASE (D-22) and
+rewrites yo at compile time (D-16, A10), so a literal reading that rejected every
+upper-case literal would orphan valid rules such as ``САЙТ``. The source is only
+compared, never modified.
+
+The second check closes escape spellings (verification W2). An escape such as the
+``\\u200b`` or ``\\uff21`` forms, a hex, octal or ``\\N{...}`` escape is not a literal
+character in the source, so the raw comparison cannot see it. The lint therefore parses
+the very source the engine compiles (the raw pattern with raw yo letters already
+rewritten to ie, as ``compile._compile_regex`` does) and tests every literal code point
+the parser produced, including class members and range endpoints, against the same
+rule: ``chr(cp).casefold()`` must equal ``normalize(chr(cp))``. Only an escape can still
+carry a yo letter after the rewrite, and such a literal never matches normalized text,
+so it is rejected, while a raw yo letter stays accepted. Escapes that denote code points
+normalization leaves alone (``\\x41``, ``\\101``, ``\\u0440``) still pass. Class range
+interiors are not enumerated; only the two endpoints are checked.
 
 ``re._parser`` and ``re._constants`` are private; they are imported in this module only
 and a test pins the node names relied on (RESEARCH Pitfall 17), so a future Python
@@ -43,6 +56,7 @@ change cannot silently turn the lint into a pass-everything function.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from re import _constants as _sre_constants
 from re import _parser as _sre_parser
@@ -72,6 +86,9 @@ _GROUPREFS = frozenset({_sre_constants.GROUPREF, _sre_constants.GROUPREF_EXISTS}
 # Cyrillic small yo (U+0451) and small ie (U+0435), spelled as code points.
 _YO = chr(0x0451)
 _IE = chr(0x0435)
+# Same rewrite the engine applies to the compile source (compile._YO_REWRITE).
+_YO_REWRITE = {0x0451: 0x0435, 0x0401: 0x0435}
+_LITERALS = frozenset({_sre_constants.LITERAL, _sre_constants.NOT_LITERAL})
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +111,7 @@ _MESSAGES: dict[str, str] = {
     "nested_variable_repeat": "A variable repeat is nested inside another repeat, which can make matching extremely slow. Flatten it or split into separate rules.",
     "repeat_cost_too_high": "The combined cost of the repeats is too high and could make matching slow. Use a bounded upper limit or split into separate rules.",
     "matches_empty_string": "The regex matches the empty string and would fire on every message. Require at least one literal character.",
-    "non_normalized_literal": "The regex contains full-width, invisible or combining characters (or other forms that normalization changes) and could never match. Retype it in canonical form: plain typed letters, no invisible, full-width or combining characters.",
+    "non_normalized_literal": "The regex contains full-width, invisible or combining characters (or other forms that normalization changes) and could never match. Retype it in canonical form: plain typed letters, no invisible, full-width or combining characters. Escapes such as \\u200b, \\uff21 or \\u0451 count too.",
 }
 
 
@@ -189,6 +206,53 @@ def _walk_unknown(av: object, found: _Findings, in_repeat: bool) -> tuple[bool, 
     return has_unbounded, has_variable
 
 
+def _code_point_changes(cp: int) -> bool:
+    """True when ``normalize`` would alter the character, ignoring plain case folding."""
+    ch = chr(cp)
+    return ch.casefold() != normalize(ch)
+
+
+def _subpatterns(av: object) -> Iterator[object]:
+    """Every parsed sub-sequence nested anywhere inside a node argument."""
+    if isinstance(av, _sre_parser.SubPattern):
+        yield av
+    elif isinstance(av, (list, tuple)):
+        for item in av:
+            yield from _subpatterns(item)
+
+
+def _has_changed_code_point(sub: object) -> bool:
+    """True when a literal, class member or class range endpoint is not normalized."""
+    for op, av in sub:  # type: ignore[attr-defined]
+        if op in _LITERALS:
+            if _code_point_changes(av):
+                return True
+        elif op == _sre_constants.IN:
+            for member_op, member in av:  # type: ignore[misc]
+                if member_op == _sre_constants.LITERAL:
+                    if _code_point_changes(member):
+                        return True
+                elif member_op == _sre_constants.RANGE and any(
+                    _code_point_changes(end) for end in member
+                ):
+                    return True
+        else:
+            for child in _subpatterns(av):
+                if _has_changed_code_point(child):
+                    return True
+    return False
+
+
+def _escape_spelled_non_normalized(raw: str) -> bool:
+    """Check the code points the engine's compile source denotes (W2)."""
+    try:
+        parsed = _sre_parser.parse(raw.translate(_YO_REWRITE))
+        return _has_changed_code_point(parsed)
+    except (re.error, OverflowError, RecursionError):
+        # The yo rewrite can break a class range; the engine skips such a row.
+        return False
+
+
 def _syntax_issue(exc: Exception) -> LintIssue:
     """Positions and parser wording only; the pattern body is never echoed."""
     if isinstance(exc, re.error):
@@ -249,6 +313,8 @@ def lint_regex(raw: str, *, max_len: int = DEFAULT_MAX_REGEX_LEN) -> list[LintIs
     issues = [_issue(code) for code in _ORDER if code in found.codes]
     if compiled.search("") is not None:
         issues.append(_issue("matches_empty_string"))
-    if raw.casefold().replace(_YO, _IE) != normalize(raw):
+    if raw.casefold().replace(_YO, _IE) != normalize(
+        raw
+    ) or _escape_spelled_non_normalized(raw):
         issues.append(_issue("non_normalized_literal"))
     return issues

@@ -236,6 +236,69 @@ def test_case_yo_and_escapes_are_exempt(pattern):
     assert lint_regex(pattern) == []
 
 
+# Escape-spelled characters (verification W2). Raw strings keep the backslash, so the
+# regex parser, not the Python literal, decodes them.
+ESCAPE_SPELLED_NON_NORMALIZED = [
+    _REMONT_HEAD + r"\u0451",  # escaped yo: the compile rewrite cannot touch it
+    r"\uff21\uff22",  # full-width A and B
+    _REMONT_HEAD + _REMONT_TAIL + r"\u200b" + chr(0x0430),  # zero-width space
+    _REMONT_HEAD + _REMONT_TAIL + r"\u00ad",  # soft hyphen
+    _REMONT_HEAD + _REMONT_TAIL + r"\U0000200b",  # eight-digit form
+    r"\u0401" + chr(0x0436),  # escaped capital yo
+    r"\N{CYRILLIC SMALL LETTER IO}" + chr(0x0436),  # named escape
+    r"\N{ZERO WIDTH SPACE}" + _REMONT_TAIL,
+    r"\u2116\d{3}",  # numero sign
+    _REMONT_HEAD + r"\u0301" + _REMONT_TAIL,  # combining acute
+    r"[\u200b" + chr(0x0430) + "]",  # class member
+    r"[" + chr(0x0430) + r"-\u0451]",  # class range ending at escaped yo
+    r"[^\u00ad]" + _REMONT_TAIL,  # negated class member
+    r"(?:" + _REMONT_HEAD + r"\u200b" + _REMONT_TAIL + r")?\d",  # inside a group
+    r"(?<=\uff21)" + _REMONT_TAIL,  # inside a lookbehind
+    _REMONT_HEAD + _REMONT_TAIL + r"(?:\u0451|" + chr(0x0430) + ")",  # inside a branch
+]
+
+
+@pytest.mark.parametrize("pattern", ESCAPE_SPELLED_NON_NORMALIZED, ids=ascii)
+def test_escape_spelled_non_normalized_is_rejected(pattern):
+    assert [i.code for i in lint_regex(pattern)] == ["non_normalized_literal"]
+
+
+def test_the_four_verifier_probes_are_rejected():
+    probes = [
+        chr(0x0435) + chr(0x043B) + "\\" + "u0451",
+        "\\" + "uff21" + "\\" + "uff22",
+        _REMONT_HEAD + _REMONT_TAIL + "\\" + "u200b" + chr(0x0430),
+        _REMONT_HEAD + _REMONT_TAIL + "\\" + "u00ad",
+    ]
+    for probe in probes:
+        assert "non_normalized_literal" in [i.code for i in lint_regex(probe)], probe
+
+
+ESCAPES_THAT_NORMALIZE_LEAVES_ALONE = [
+    r"\x41\x42",  # Latin letters, case-exempt
+    r"\101\102",  # octal spelling of the same
+    r"\u0440\u0435\u043c\u043e\u043d\u0442",  # plain Cyrillic, escaped
+    r"\U00000440\U00000435",
+    r"\N{CYRILLIC SMALL LETTER ER}\N{CYRILLIC SMALL LETTER IE}",
+    r"\N{LATIN SMALL LETTER A}\d{2}",
+    r"[\u0430-\u044f]+",  # class range of plain letters
+    r"[\u0430\u0431]\d{2}",
+    r"\u0410\u0411",  # capital letters: case is exempt
+    r"\.\*\+\?\\",  # escaped metacharacters
+    r"\u0020x",  # escaped space
+]
+
+
+@pytest.mark.parametrize("pattern", ESCAPES_THAT_NORMALIZE_LEAVES_ALONE, ids=ascii)
+def test_escapes_that_normalize_leaves_alone_stay_accepted(pattern):
+    assert lint_regex(pattern) == []
+
+
+def test_raw_yo_is_still_exempt_but_escaped_yo_is_not():
+    assert lint_regex(chr(0x0451) + chr(0x0436)) == []
+    assert lint_regex(r"\u0451" + chr(0x0436)) != []
+
+
 # --- timing guard (ROADMAP criterion 4) -----------------------------------------------
 
 HOSTILE_TEXTS = {
