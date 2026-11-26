@@ -9,6 +9,10 @@
 sheets-sa.json
 var/
 
+# Real chat messages must never be committed until the team's data-handling rules allow
+# it (personal data; Telegram ToS section 1.5 concern for labelled message corpora).
+tests/fixtures/rule_engine/real/
+
 # Tooling caches
 .venv/
 __pycache__/

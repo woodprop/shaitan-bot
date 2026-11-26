@@ -42,8 +42,15 @@ IGNORED = [
     "var/shaitan.db",
     "var/shaitan.lock",
     ".venv/x",
+    "tests/fixtures/rule_engine/real/example.jsonl",
 ]
-NOT_IGNORED = [".env.example", "uv.lock", ".python-version", "pyproject.toml"]
+NOT_IGNORED = [
+    ".env.example",
+    "uv.lock",
+    ".python-version",
+    "pyproject.toml",
+    "tests/fixtures/rule_engine/keywords_core.jsonl",
+]
 
 
 @pytest.mark.parametrize("path", IGNORED)
