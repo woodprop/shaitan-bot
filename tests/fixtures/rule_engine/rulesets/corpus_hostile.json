@@ -1,0 +1,13 @@
+{
+  "niches": [
+    {"id": 1, "name": "hostile"}
+  ],
+  "keywords": [
+    {"id": 10, "niche_id": 1, "pattern_raw": "ремонт*", "pattern_normalized": "ремонт", "is_prefix": 1, "is_phrase": 0}
+  ],
+  "regexes": [
+    {"id": 1, "niche_id": 1, "pattern": "\\w+\\d"},
+    {"id": 2, "niche_id": 1, "pattern": "ремонт.*квартир"},
+    {"id": 3, "niche_id": 1, "pattern": "\\w{1,30}x"}
+  ]
+}

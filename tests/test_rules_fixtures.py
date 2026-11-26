@@ -315,6 +315,53 @@ def test_save_check_record(record):
     assert spec.is_phrase is expected["is_phrase"]
 
 
+# --- Category coverage (T-02-24) ---------------------------------------------------
+
+# Floors on the whole synthetic corpus (CONTEXT D-30 and Claude's Discretion list).
+REQUIRED_CATEGORIES = {
+    "yo_ye": 3,
+    "fullwidth": 2,
+    "zero_width": 3,
+    "mixed_case": 2,
+    "prefix_positive": 4,
+    "exact_token": 2,
+    "phrase_positive": 3,
+    "phrase_negative": 3,
+    "niche_veto": 3,
+    "global_veto": 2,
+    "regex_positive": 3,
+    "multi_niche": 2,
+    "post_reload": 2,
+    "morphology_known_gaps": 3,
+    "hostile_input": 2,
+    "no_match": 2,
+    "trailing_wildcard_rejected_under_min_length": 3,
+}
+MIN_TOTAL_RECORDS = 60
+
+
+def test_every_required_category_meets_its_minimum():
+    corpus = rules_support.load_records(include_real=False)
+    counts: dict[str, int] = {}
+    for record in corpus:
+        category = record.get("category")
+        counts[category] = counts.get(category, 0) + 1
+
+    short = {
+        category: f"{counts.get(category, 0)} < {minimum}"
+        for category, minimum in REQUIRED_CATEGORIES.items()
+        if counts.get(category, 0) < minimum
+    }
+    assert not short, f"fixture categories below their minimum: {short}"
+    assert len(corpus) >= MIN_TOTAL_RECORDS, f"only {len(corpus)} synthetic records"
+
+
+def test_every_record_carries_a_category_and_a_note():
+    for record in rules_support.load_records(include_real=False):
+        assert record.get("category"), f"{record['id']}: no category"
+        assert record.get("note"), f"{record['id']}: no note"
+
+
 # --- Engine behavior ---------------------------------------------------------------
 
 WORD = "ремонт"
