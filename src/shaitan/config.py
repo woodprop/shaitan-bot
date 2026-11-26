@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from pydantic import SecretStr, ValidationError, field_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from shaitan.db import DB_FILENAME
@@ -62,6 +62,21 @@ class StateSettings(BaseSettings):
 
     # Dev default ./var; production sets /var/lib/shaitan-bot via the systemd unit (D-06).
     state_dir: Path = Path("var")
+
+    # Rule-engine knobs. They live here, not on Settings, so the credential-free rules
+    # CLI can load them. shaitan.rules never imports this module, so the defaults are
+    # duplicated there on purpose and tied together by tests. Every consumer must read
+    # the configured value and must not fall back to a module default in production.
+    #
+    # Minimum normalized length of a keyword or stop-word stem (D-18). Consumers: the
+    # CLI save path, through validate_keyword and validate_stopword.
+    rules_min_kw_len: int = Field(default=3, ge=1)
+    # Maximum regex pattern length (D-21 item 2). Consumers: the CLI save path through
+    # lint_regex, and the loader through make_sqlite_loader and build_ruleset.
+    rules_max_regex_len: int = Field(default=200, ge=1)
+    # Cap on the normalized message text that regexes run on (D-21 item 1). Consumer: the Engine
+    # composition root, as Engine(..., max_text_len=...).
+    rules_max_text_len: int = Field(default=4096, ge=1)
 
     @property
     def db_path(self) -> Path:

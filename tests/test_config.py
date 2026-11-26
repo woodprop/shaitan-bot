@@ -143,3 +143,86 @@ def test_settings_extends_state_settings(settings_factory, tmp_path):
     assert isinstance(settings, StateSettings)
     assert isinstance(settings, Settings)
     assert settings.db_path.parent == tmp_path / "state"
+
+
+# --- rule-engine knobs (D-18, D-21 items 1 and 2) -------------------------------------
+
+RULES_KNOBS = (
+    ("RULES_MIN_KW_LEN", "rules_min_kw_len", 3),
+    ("RULES_MAX_REGEX_LEN", "rules_max_regex_len", 200),
+    ("RULES_MAX_TEXT_LEN", "rules_max_text_len", 4096),
+)
+
+
+def _credentials(clean_env) -> None:
+    clean_env.setenv("TG_API_ID", "12345")
+    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
+
+
+def test_rules_knob_defaults_on_state_settings_and_settings(
+    clean_env, settings_factory
+):
+    state = StateSettings(_env_file=None)
+    full = settings_factory()
+    for _, attribute, default in RULES_KNOBS:
+        assert getattr(state, attribute) == default
+        assert getattr(full, attribute) == default
+
+
+def test_rules_knobs_exist_without_credentials(clean_env):
+    settings = StateSettings(_env_file=None)
+    assert (
+        settings.rules_min_kw_len,
+        settings.rules_max_regex_len,
+        settings.rules_max_text_len,
+    ) == (3, 200, 4096)
+
+
+@pytest.mark.parametrize(("variable", "attribute", "default"), RULES_KNOBS)
+def test_rules_knob_env_override(clean_env, variable, attribute, default):
+    _credentials(clean_env)
+    clean_env.setenv(variable, "17")
+    assert getattr(StateSettings(_env_file=None), attribute) == 17
+    assert getattr(load_settings(env_file=None), attribute) == 17
+
+
+@pytest.mark.parametrize(("variable", "attribute", "default"), RULES_KNOBS)
+@pytest.mark.parametrize("bad", ["0", "-98765", "abc98765", "3.5"])
+def test_rules_knob_invalid_value_is_named_but_not_echoed(
+    clean_env, variable, attribute, default, bad
+):
+    _credentials(clean_env)
+    clean_env.setenv(variable, bad)
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    assert info.value.invalid == [variable]
+    assert variable in str(info.value)
+    assert bad not in str(info.value).replace(variable, "")
+
+
+def test_rules_min_kw_len_default_matches_the_grammar_default():
+    from shaitan.rules.grammar import DEFAULT_MIN_KW_LEN
+
+    assert StateSettings(_env_file=None).rules_min_kw_len == DEFAULT_MIN_KW_LEN
+
+
+def test_rules_knob_default_matches_the_regex_lint_default():
+    from shaitan.rules.regex_lint import DEFAULT_MAX_REGEX_LEN
+
+    assert StateSettings(_env_file=None).rules_max_regex_len == DEFAULT_MAX_REGEX_LEN
+
+
+@pytest.fixture
+def dirty_rules_env(monkeypatch):
+    """Simulate a developer shell that exports rule knobs; request it before ``clean_env``."""
+    for variable, _, _ in RULES_KNOBS:
+        monkeypatch.setenv(variable, "99")
+
+
+def test_clean_env_scrubs_rules_variables_from_the_shell(dirty_rules_env, clean_env):
+    settings = StateSettings(_env_file=None)
+    assert (
+        settings.rules_min_kw_len,
+        settings.rules_max_regex_len,
+        settings.rules_max_text_len,
+    ) == (3, 200, 4096)

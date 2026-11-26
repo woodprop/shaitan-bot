@@ -22,12 +22,12 @@ _APP_ENV_VARS = ("STATE_DIR", "LOG_LEVEL")
 
 
 def _is_app_env_var(name: str) -> bool:
-    return name.startswith("TG_") or name in _APP_ENV_VARS
+    return name.startswith(("TG_", "RULES_")) or name in _APP_ENV_VARS
 
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    """Delete every application environment variable (TG_*, STATE_DIR, LOG_LEVEL)."""
+    """Delete every application environment variable (TG_*, RULES_*, STATE_DIR, LOG_LEVEL)."""
     for name in list(os.environ):
         if _is_app_env_var(name):
             monkeypatch.delenv(name, raising=False)
