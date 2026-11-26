@@ -175,9 +175,11 @@ def test_stopwords_reject_bad_grammar_unknown_niche_and_duplicates(state, capsys
     assert "ghost" in err_of(capsys)
 
     assert main(["stopwords", "add", "бесплатно", "--global"]) == 0
+    capsys.readouterr()
     assert main(["stopwords", "add", "БЕСПЛАТНО", "--global"]) == 2
     assert "stopword already exists" in err_of(capsys)
     assert main(["stopwords", "add", "бесплатно", "--niche", "repair"]) == 0  # global + niche
+    capsys.readouterr()
     assert main(["stopwords", "add", "бесплатно", "--niche", "repair"]) == 2
     assert "stopword already exists" in err_of(capsys)
     assert len(rows(capsys, "stopwords", "list")) == 2

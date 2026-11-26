@@ -119,6 +119,26 @@ class KeywordRecord:
     created_at: str
 
 
+@dataclass(frozen=True)
+class StopwordRecord:
+    id: int
+    scope: str
+    niche_id: int | None
+    pattern_raw: str
+    pattern_normalized: str
+    is_prefix: bool
+    is_phrase: bool
+    created_at: str
+
+
+@dataclass(frozen=True)
+class RegexRecord:
+    id: int
+    niche_id: int
+    pattern: str
+    created_at: str
+
+
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -277,3 +297,145 @@ async def list_keywords(
     return [
         KeywordRecord(r[0], r[1], r[2], r[3], bool(r[4]), bool(r[5]), r[6]) for r in rows
     ]
+
+
+_DELETE_BY_ID = {
+    "keywords": "DELETE FROM keywords WHERE id = ?",
+    "stopwords": "DELETE FROM stopwords WHERE id = ?",
+    "regexes": "DELETE FROM regexes WHERE id = ?",
+}
+
+
+async def _delete_by_id(conn: aiosqlite.Connection, table: str, row_id: int) -> bool:
+    if not 0 <= row_id <= _MAX_ROW_ID:
+        return False
+    cur = await conn.execute(_DELETE_BY_ID[table], (row_id,))
+    removed = cur.rowcount > 0
+    await conn.commit()
+    return removed
+
+
+async def remove_keyword(conn: aiosqlite.Connection, keyword_id: int) -> bool:
+    """Delete a keyword; return whether a row was deleted."""
+    return await _delete_by_id(conn, "keywords", keyword_id)
+
+
+async def add_stopword(
+    conn: aiosqlite.Connection,
+    scope: str,
+    niche_id: int | None,
+    pattern_raw: str,
+    pattern_normalized: str,
+    is_prefix: bool,
+    is_phrase: bool,
+) -> int:
+    """Insert a stop-word; ``scope`` is ``global`` (``niche_id`` None) or ``niche``."""
+    cur = await conn.execute(
+        "INSERT INTO stopwords (scope, niche_id, pattern_raw, pattern_normalized, "
+        "is_prefix, is_phrase, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            scope,
+            niche_id,
+            pattern_raw,
+            pattern_normalized,
+            int(is_prefix),
+            int(is_phrase),
+            _utc_now_iso(),
+        ),
+    )
+    row_id = cur.lastrowid
+    await conn.commit()
+    assert row_id is not None
+    return row_id
+
+
+async def list_stopwords(
+    conn: aiosqlite.Connection, niche_id: int | None = None
+) -> list[StopwordRecord]:
+    """List stop-words; with a niche id, that niche's rows plus the global rows."""
+    query = (
+        "SELECT id, scope, niche_id, pattern_raw, pattern_normalized, is_prefix, "
+        "is_phrase, created_at FROM stopwords"
+    )
+    params: tuple[int, ...] = ()
+    if niche_id is not None:
+        query += " WHERE niche_id = ? OR scope = 'global'"
+        params = (niche_id,)
+    async with conn.execute(query + " ORDER BY id", params) as cur:
+        rows = await cur.fetchall()
+    return [
+        StopwordRecord(r[0], r[1], r[2], r[3], r[4], bool(r[5]), bool(r[6]), r[7])
+        for r in rows
+    ]
+
+
+async def remove_stopword(conn: aiosqlite.Connection, stopword_id: int) -> bool:
+    return await _delete_by_id(conn, "stopwords", stopword_id)
+
+
+async def add_regex(conn: aiosqlite.Connection, niche_id: int, pattern: str) -> int:
+    cur = await conn.execute(
+        "INSERT INTO regexes (niche_id, pattern, created_at) VALUES (?, ?, ?)",
+        (niche_id, pattern, _utc_now_iso()),
+    )
+    row_id = cur.lastrowid
+    await conn.commit()
+    assert row_id is not None
+    return row_id
+
+
+async def list_regexes(
+    conn: aiosqlite.Connection, niche_id: int | None = None
+) -> list[RegexRecord]:
+    query = "SELECT id, niche_id, pattern, created_at FROM regexes"
+    params: tuple[int, ...] = ()
+    if niche_id is not None:
+        query += " WHERE niche_id = ?"
+        params = (niche_id,)
+    async with conn.execute(query + " ORDER BY id", params) as cur:
+        rows = await cur.fetchall()
+    return [RegexRecord(*row) for row in rows]
+
+
+async def remove_regex(conn: aiosqlite.Connection, regex_id: int) -> bool:
+    return await _delete_by_id(conn, "regexes", regex_id)
+
+
+async def chat_exists(conn: aiosqlite.Connection, chat_id: int) -> bool:
+    async with conn.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)) as cur:
+        return await cur.fetchone() is not None
+
+
+async def map_chat_niche(
+    conn: aiosqlite.Connection, chat_id: int, niche_id: int
+) -> bool:
+    """Map a chat to a niche; return False when the pair already existed."""
+    cur = await conn.execute(
+        "INSERT OR IGNORE INTO chat_niches (chat_id, niche_id) VALUES (?, ?)",
+        (chat_id, niche_id),
+    )
+    added = cur.rowcount > 0
+    await conn.commit()
+    return added
+
+
+async def unmap_chat_niche(
+    conn: aiosqlite.Connection, chat_id: int, niche_id: int
+) -> bool:
+    """Remove a mapping; return whether it existed."""
+    cur = await conn.execute(
+        "DELETE FROM chat_niches WHERE chat_id = ? AND niche_id = ?",
+        (chat_id, niche_id),
+    )
+    removed = cur.rowcount > 0
+    await conn.commit()
+    return removed
+
+
+async def list_chat_niches(conn: aiosqlite.Connection) -> list[tuple[int, int]]:
+    """Return ``(chat_id, niche_id)`` pairs ordered by chat, then niche."""
+    async with conn.execute(
+        "SELECT chat_id, niche_id FROM chat_niches ORDER BY chat_id, niche_id"
+    ) as cur:
+        rows = await cur.fetchall()
+    return [(int(r[0]), int(r[1])) for r in rows]

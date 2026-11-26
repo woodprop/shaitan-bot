@@ -6,6 +6,16 @@
     python -m shaitan.cli niches list
     python -m shaitan.cli keywords add <niche> <pattern>
     python -m shaitan.cli keywords list [--niche <niche>]
+    python -m shaitan.cli keywords remove <id>
+    python -m shaitan.cli stopwords add <pattern> (--global | --niche <niche>)
+    python -m shaitan.cli stopwords list [--niche <niche>]
+    python -m shaitan.cli stopwords remove <id>
+    python -m shaitan.cli regexes add <niche> <pattern>
+    python -m shaitan.cli regexes list [--niche <niche>]
+    python -m shaitan.cli regexes remove <id>
+    python -m shaitan.cli niches map <niche> <chat>
+    python -m shaitan.cli niches unmap <niche> <chat>
+    python -m shaitan.cli niches mappings
 
 The allowlist stores *marked* chat ids only, the form ``event.chat_id`` yields, so a
 wrong id is rejected here instead of silently matching nothing at ingest time
@@ -37,13 +47,30 @@ from shaitan.db import (
     add_chat,
     add_keyword,
     add_niche,
+    add_regex,
+    add_stopword,
+    chat_exists,
     find_niche_id,
+    list_chat_niches,
     list_chats,
     list_keywords,
     list_niches,
+    list_regexes,
+    list_stopwords,
+    map_chat_niche,
     open_db,
+    remove_keyword,
+    remove_regex,
+    remove_stopword,
+    unmap_chat_niche,
 )
-from shaitan.rules.grammar import GrammarError, PatternSpec, validate_keyword
+from shaitan.rules.grammar import (
+    GrammarError,
+    PatternSpec,
+    validate_keyword,
+    validate_stopword,
+)
+from shaitan.rules.regex_lint import lint_regex
 
 # SQLite INTEGER PRIMARY KEY is a signed 64-bit value.
 _MAX_ID_MAGNITUDE = 2**63 - 1
@@ -155,7 +182,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     listing.set_defaults(handler=_cmd_chats_list)
 
-    niches = groups.add_parser("niches", help="niches (lead categories)")
+    niches = groups.add_parser("niches", help="niches (lead categories) and chat mappings")
     actions = niches.add_subparsers(dest="action", required=True)
     add = actions.add_parser("add", help="create a niche")
     add.add_argument("name", help="niche name (not purely digits, at most 64 characters)")
@@ -164,6 +191,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "list", help="print the niches, one tab-separated row each"
     )
     listing.set_defaults(handler=_cmd_niches_list)
+    for verb, handler, text in (
+        ("map", _cmd_niches_map, "map a chat from the allowlist to a niche"),
+        ("unmap", _cmd_niches_unmap, "remove a chat-to-niche mapping"),
+    ):
+        mapper = actions.add_parser(verb, help=text)
+        mapper.add_argument("niche", help="niche id or name")
+        mapper.add_argument("chat", help="marked chat id (-100...) or t.me/c/<id>/... link")
+        mapper.set_defaults(handler=handler)
+    mappings = actions.add_parser(
+        "mappings", help="print chat_id and niche_id pairs, one tab-separated row each"
+    )
+    mappings.set_defaults(handler=_cmd_niches_mappings)
 
     keywords = groups.add_parser("keywords", help="niche keywords")
     actions = keywords.add_subparsers(dest="action", required=True)
@@ -180,7 +219,64 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     listing.add_argument("--niche", help="only this niche (id or name)")
     listing.set_defaults(handler=_cmd_keywords_list)
+    _add_remove_parser(actions, "keyword", remove_keyword)
+
+    stopwords = groups.add_parser(
+        "stopwords", help="stop-words that veto a niche match (global or per niche)"
+    )
+    actions = stopwords.add_subparsers(dest="action", required=True)
+    add = actions.add_parser(
+        "add",
+        help="add a stop-word with the keyword grammar, global or for one niche",
+        description="Add a stop-word. Put -- before a pattern that starts with '-'.",
+    )
+    add.add_argument("pattern", help="word, word* or an exact phrase")
+    scope = add.add_mutually_exclusive_group(required=True)
+    scope.add_argument(
+        "--global", dest="is_global", action="store_true", help="applies to every niche"
+    )
+    scope.add_argument("--niche", help="applies to this niche only (id or name)")
+    add.set_defaults(handler=_cmd_stopwords_add)
+    listing = actions.add_parser(
+        "list", help="print stop-words, one tab-separated row each"
+    )
+    listing.add_argument(
+        "--niche", help="only this niche's stop-words plus the global ones"
+    )
+    listing.set_defaults(handler=_cmd_stopwords_list)
+    _add_remove_parser(actions, "stopword", remove_stopword)
+
+    regexes = groups.add_parser("regexes", help="per-niche regular expressions")
+    actions = regexes.add_subparsers(dest="action", required=True)
+    add = actions.add_parser(
+        "add",
+        help="add a regex to a niche after the safety lint",
+        description="Add a regex. Put -- before a pattern that starts with '-'.",
+    )
+    add.add_argument("niche", help="niche id or name")
+    add.add_argument("pattern", help="regular expression")
+    add.set_defaults(handler=_cmd_regexes_add)
+    listing = actions.add_parser(
+        "list", help="print regexes, one tab-separated row each"
+    )
+    listing.add_argument("--niche", help="only this niche (id or name)")
+    listing.set_defaults(handler=_cmd_regexes_list)
+    _add_remove_parser(actions, "regex", remove_regex)
+
     return parser
+
+
+def _add_remove_parser(
+    actions: argparse._SubParsersAction[argparse.ArgumentParser],
+    noun: str,
+    remover: Callable[[aiosqlite.Connection, int], Awaitable[bool]],
+) -> None:
+    """Register ``remove ID`` (alias ``rm``) for one rule table."""
+    parser = actions.add_parser(
+        "remove", aliases=["rm"], help=f"delete a {noun} by id (see the list output)"
+    )
+    parser.add_argument("id", type=int, help=f"{noun} id")
+    parser.set_defaults(handler=_remove_handler(noun, remover))
 
 
 def _tsv_field(value: object) -> str:
@@ -366,6 +462,152 @@ def _cmd_keywords_list(args: argparse.Namespace) -> int:
                 k.created_at,
             )
             for k in await list_keywords(conn, niche_id)
+        ]
+
+    for line in _with_db(_load_settings(), work):
+        print(line)
+    return 0
+
+
+def _cmd_niches_map(args: argparse.Namespace) -> int:
+    try:
+        chat_id = normalize_chat_id(args.chat)
+    except ChatIdError as exc:
+        raise _CliError(str(exc)) from None
+
+    async def work(conn: aiosqlite.Connection) -> tuple[int, bool]:
+        niche_id = await _resolve_niche(conn, args.niche)
+        if not await chat_exists(conn, chat_id):
+            raise _CliError(
+                f"chat {chat_id} is not in the allowlist; run `chats add {chat_id}` first"
+            )
+        return niche_id, await map_chat_niche(conn, chat_id, niche_id)
+
+    niche_id, added = _with_db(_load_settings(), work)
+    state = "mapped" if added else "already mapped"
+    print(f"{state} chat={chat_id} niche={niche_id}")
+    return 0
+
+
+def _cmd_niches_unmap(args: argparse.Namespace) -> int:
+    try:
+        chat_id = normalize_chat_id(args.chat)
+    except ChatIdError as exc:
+        raise _CliError(str(exc)) from None
+
+    async def work(conn: aiosqlite.Connection) -> tuple[int, bool]:
+        niche_id = await _resolve_niche(conn, args.niche)
+        return niche_id, await unmap_chat_niche(conn, chat_id, niche_id)
+
+    niche_id, removed = _with_db(_load_settings(), work)
+    if not removed:
+        raise _CliError(f"chat {chat_id} is not mapped to niche {niche_id}")
+    print(f"unmapped chat={chat_id} niche={niche_id}")
+    return 0
+
+
+def _cmd_niches_mappings(args: argparse.Namespace) -> int:
+    for chat_id, niche_id in _with_db(_load_settings(), list_chat_niches):
+        print(_tsv(chat_id, niche_id))
+    return 0
+
+
+def _remove_handler(
+    noun: str, remover: Callable[[aiosqlite.Connection, int], Awaitable[bool]]
+) -> Callable[[argparse.Namespace], int]:
+    def handler(args: argparse.Namespace) -> int:
+        async def work(conn: aiosqlite.Connection) -> bool:
+            return await remover(conn, args.id)
+
+        if not _with_db(_load_settings(), work):
+            raise _CliError(f"{noun} id={args.id} not found")
+        print(f"removed {noun} id={args.id}")
+        return 0
+
+    return handler
+
+
+def _cmd_stopwords_add(args: argparse.Namespace) -> int:
+    settings = _load_settings()
+    spec = _validate_pattern(validate_stopword, args.pattern, settings.rules_min_kw_len)
+    scope = "global" if args.is_global else "niche"
+
+    async def work(conn: aiosqlite.Connection) -> tuple[int, int | None]:
+        niche_id = None if args.is_global else await _resolve_niche(conn, args.niche)
+        try:
+            row_id = await add_stopword(
+                conn,
+                scope,
+                niche_id,
+                spec.pattern_raw,
+                spec.pattern_normalized,
+                spec.is_prefix,
+                spec.is_phrase,
+            )
+        except sqlite3.IntegrityError as exc:
+            if _is_unique_violation(exc):
+                raise _CliError("stopword already exists") from None
+            raise
+        return row_id, niche_id
+
+    row_id, niche_id = _with_db(settings, work)
+    where = f"scope={scope}" + ("" if niche_id is None else f" niche={niche_id}")
+    print(
+        f"added stopword id={row_id} {where} "
+        f"pattern={_tsv_field(spec.pattern_normalized)} "
+        f"prefix={_flag(spec.is_prefix)} phrase={_flag(spec.is_phrase)}"
+    )
+    return 0
+
+
+def _cmd_stopwords_list(args: argparse.Namespace) -> int:
+    async def work(conn: aiosqlite.Connection) -> list[str]:
+        niche_id = None if args.niche is None else await _resolve_niche(conn, args.niche)
+        return [
+            _tsv(
+                s.id,
+                s.scope,
+                s.niche_id,
+                s.pattern_raw,
+                s.pattern_normalized,
+                _flag(s.is_prefix),
+                _flag(s.is_phrase),
+                s.created_at,
+            )
+            for s in await list_stopwords(conn, niche_id)
+        ]
+
+    for line in _with_db(_load_settings(), work):
+        print(line)
+    return 0
+
+
+def _cmd_regexes_add(args: argparse.Namespace) -> int:
+    settings = _load_settings()
+    issues = lint_regex(args.pattern, max_len=settings.rules_max_regex_len)
+    if issues:
+        raise _CliError(*(f"{issue.code}: {issue.message}" for issue in issues))
+
+    async def work(conn: aiosqlite.Connection) -> tuple[int, int]:
+        niche_id = await _resolve_niche(conn, args.niche)
+        try:
+            return await add_regex(conn, niche_id, args.pattern), niche_id
+        except sqlite3.IntegrityError as exc:
+            if _is_unique_violation(exc):
+                raise _CliError("regex already exists") from None
+            raise
+
+    row_id, niche_id = _with_db(settings, work)
+    print(f"added regex id={row_id} niche={niche_id}")
+    return 0
+
+
+def _cmd_regexes_list(args: argparse.Namespace) -> int:
+    async def work(conn: aiosqlite.Connection) -> list[str]:
+        niche_id = None if args.niche is None else await _resolve_niche(conn, args.niche)
+        return [
+            _tsv(r.id, r.niche_id, r.pattern, r.created_at)
+            for r in await list_regexes(conn, niche_id)
         ]
 
     for line in _with_db(_load_settings(), work):
