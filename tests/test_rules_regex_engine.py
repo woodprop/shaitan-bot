@@ -6,6 +6,8 @@ fixture harness. Line-break, full-width and zero-width inputs are spelled as esc
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from shaitan.rules.compile import RulesetBuildError, build_ruleset
@@ -279,3 +281,81 @@ def test_evaluation_is_deterministic_across_calls_and_engines():
     assert isinstance(result, Evaluation)
     assert first.evaluate(text, [1]) == result
     assert second.evaluate(text, [1]) == result
+
+
+# --- hostile-input regression guard (ROADMAP criterion 4) ----------------------------
+
+ACCEPTED_SHAPES = [
+    r"\w+\d",
+    "ремонт.*квартир",
+    r"\w{1,30}x",
+    "a+b",
+    r"\w+\s?\d",
+    "x{1,5}y",
+    "a{0,100}a{0,100}x",
+    r"(?:\d{3}-){3}",
+]
+REJECTED_SHAPES = [
+    "a+.{0,100}x",
+    "(?:a{1,10}){1,10}x",
+    "(?:a{0,100}){0,100}b",
+    "a{0,30}a{0,30}a{0,30}x",
+    "a*",
+    "(a+)+",
+    "(foo|bar)+",
+]
+HOSTILE_TEXTS = {
+    "cyrillic_4096": "я" * 4096,
+    "latin_4096": "a" * 4096,
+    "near_miss_4096": "a" * 4095 + "!",
+    "spaces_4096": " " * 4096,
+    "repeated_word_4096": ("ремонт " * 800)[:4096],
+    "latin_20000": "a" * 20000,
+    "repeated_word_20000": ("ремонт " * 3000)[:20000],
+}
+TIME_BOUND_SECONDS = 3.0
+
+
+def test_accepted_shapes_really_are_accepted():
+    for shape in ACCEPTED_SHAPES:
+        assert lint_regex(shape) == [], shape
+
+
+@pytest.mark.parametrize("label", sorted(HOSTILE_TEXTS))
+def test_accepted_shapes_finish_within_the_guard(label):
+    for shape in ACCEPTED_SHAPES:
+        assert lint_regex(shape) == [], "guard must only time accepted shapes"
+    rules = ruleset([(i, 1, shape) for i, shape in enumerate(ACCEPTED_SHAPES, 1)])
+    assert rules.skipped_regex_ids == ()
+    engine = Engine(None, rules)
+    text = HOSTILE_TEXTS[label]
+
+    start = time.perf_counter()
+    engine.evaluate(text, [1])
+    elapsed = time.perf_counter() - start
+    assert elapsed < TIME_BOUND_SECONDS, (
+        f"accepted shapes on text {label} took {elapsed:.2f} seconds"
+    )
+
+
+@pytest.mark.parametrize("shape", ACCEPTED_SHAPES)
+def test_each_accepted_shape_is_bounded_on_the_hostile_texts(shape):
+    rules = ruleset([(1, 1, shape)])
+    assert rules.skipped_regex_ids == ()
+    for label, text in HOSTILE_TEXTS.items():
+        start = time.perf_counter()
+        evaluate(rules, text, [1])
+        elapsed = time.perf_counter() - start
+        assert elapsed < TIME_BOUND_SECONDS, (
+            f"shape {shape!r} on text {label} took {elapsed:.2f} seconds"
+        )
+
+
+@pytest.mark.parametrize("shape", REJECTED_SHAPES)
+def test_rejected_shapes_never_reach_the_matcher(shape):
+    rules = ruleset([(11, 1, shape), (12, 1, "ремонт")])
+    assert rules.skipped_regex_ids == (11,)
+    assert [rule.rule_id for rule in rules.regexes[1]] == [12]
+    start = time.perf_counter()
+    evaluate(rules, HOSTILE_TEXTS["latin_20000"], [1])
+    assert time.perf_counter() - start < TIME_BOUND_SECONDS
