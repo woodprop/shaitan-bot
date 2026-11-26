@@ -324,12 +324,14 @@ def _with_db(
     return asyncio.run(runner())
 
 
-def _validate_pattern(
-    validator: Callable[..., PatternSpec], raw: str, min_len: int
-) -> PatternSpec:
-    """Run the shared grammar validator with the configured minimum length."""
+def _validate_pattern(check: Callable[[], PatternSpec]) -> PatternSpec:
+    """Run a shared grammar validator and turn its refusal into a CLI error.
+
+    The caller writes the validator call itself, with ``min_len`` passed explicitly, so
+    the wiring check in tests/test_rules_contract.py can see every limit being threaded.
+    """
     try:
-        return validator(raw, min_len=min_len)
+        return check()
     except GrammarError as exc:
         raise _CliError(f"{exc.code}: {exc}") from None
 
@@ -420,7 +422,9 @@ def _cmd_niches_list(args: argparse.Namespace) -> int:
 
 def _cmd_keywords_add(args: argparse.Namespace) -> int:
     settings = _load_settings()
-    spec = _validate_pattern(validate_keyword, args.pattern, settings.rules_min_kw_len)
+    spec = _validate_pattern(
+        lambda: validate_keyword(args.pattern, min_len=settings.rules_min_kw_len)
+    )
 
     async def work(conn: aiosqlite.Connection) -> tuple[int, int]:
         niche_id = await _resolve_niche(conn, args.niche)
@@ -529,7 +533,9 @@ def _remove_handler(
 
 def _cmd_stopwords_add(args: argparse.Namespace) -> int:
     settings = _load_settings()
-    spec = _validate_pattern(validate_stopword, args.pattern, settings.rules_min_kw_len)
+    spec = _validate_pattern(
+        lambda: validate_stopword(args.pattern, min_len=settings.rules_min_kw_len)
+    )
     scope = "global" if args.is_global else "niche"
 
     async def work(conn: aiosqlite.Connection) -> tuple[int, int | None]:
