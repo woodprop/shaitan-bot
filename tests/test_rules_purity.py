@@ -152,6 +152,61 @@ def test_importing_the_package_leaves_io_modules_unloaded(child_env):
     assert result.returncode == 0, result.stderr
 
 
+def _imports_top_level(tree: ast.AST, name: str) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(
+            alias.name.split(".")[0] == name for alias in node.names
+        ):
+            return True
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module
+            and node.module.split(".")[0] == name
+        ):
+            return True
+    return False
+
+
+def test_only_the_loader_module_imports_aiosqlite():
+    importers = sorted(
+        path.name
+        for path in _module_files()
+        if _imports_top_level(ast.parse(path.read_text(encoding="utf-8")), "aiosqlite")
+    )
+    assert importers == [LOADER_MODULE]
+
+
+@pytest.mark.parametrize(
+    ("module", "expect_aiosqlite"),
+    [
+        ("shaitan.rules.engine", False),
+        ("shaitan.rules", False),
+        ("shaitan.rules.load", True),
+    ],
+)
+def test_aiosqlite_is_loaded_only_by_the_loader_module(
+    child_env, module, expect_aiosqlite
+):
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(RULES_DIR.parent.parent)!r})\n"
+        f"import {module}\n"
+        f"assert ({module}.__file__ or '').startswith({str(RULES_DIR.parent)!r})\n"
+        "print('aiosqlite' in sys.modules)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        env=child_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(expect_aiosqlite)
+
+
 # --- the checkers must actually fail on violations ----------------------------------
 
 
