@@ -19,12 +19,17 @@ Record schema (D-29 as amended by A8)::
     reload_to           optional str, second ruleset name loaded through Engine.reload
     expected_matches_after_reload     expected_matches once reload_to is applied
     expected_vetoed_by_after_reload   expected_vetoed_by once reload_to is applied
+    expected_skipped_regex_ids        optional list[int], asserted against
+                                      Evaluation.skipped_regex_ids
 
 Ruleset file schema: ``niches`` ({id, name}), ``chat_niches`` ({chat_id, niche_id})
 and ``keywords`` ({id, niche_id, pattern_raw, pattern_normalized, is_prefix,
 is_phrase}) with the same columns a database row carries. An optional ``stopwords``
 section carries ``id``, ``scope``, ``niche_id`` (null for global), ``pattern_raw``,
-``pattern_normalized``, ``is_prefix`` and ``is_phrase``.
+``pattern_normalized``, ``is_prefix`` and ``is_phrase``. An optional ``regexes`` section
+carries ``id``, ``niche_id`` and the raw ``pattern``. An optional top-level ``engine``
+object carries ``max_text_len`` (passed to ``Engine``) and ``max_regex_len`` (passed to
+``build_ruleset``).
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from shaitan.rules.models import (
     Evaluation,
     Keyword,
     Niche,
+    RegexRule,
     Ruleset,
     Stopword,
 )
@@ -46,8 +52,21 @@ FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "rule_engine"
 RULESET_DIR = FIXTURE_DIR / "rulesets"
 
 
+def _read_ruleset_file(name: str) -> dict:
+    return json.loads((RULESET_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def load_engine_options(name: str) -> dict:
+    """Keyword arguments for ``Engine`` defined by the ruleset file (``max_text_len``)."""
+    engine = _read_ruleset_file(name).get("engine", {})
+    return {"max_text_len": engine["max_text_len"]} if "max_text_len" in engine else {}
+
+
 def load_ruleset_file(name: str) -> Ruleset:
-    data = json.loads((RULESET_DIR / f"{name}.json").read_text(encoding="utf-8"))
+    data = _read_ruleset_file(name)
+    build_options = {}
+    if "max_regex_len" in data.get("engine", {}):
+        build_options["max_regex_len"] = data["engine"]["max_regex_len"]
     return build_ruleset(
         niches=[Niche(row["id"], row["name"]) for row in data.get("niches", [])],
         chat_niches=[
@@ -75,6 +94,11 @@ def load_ruleset_file(name: str) -> Ruleset:
             )
             for row in data.get("stopwords", [])
         ],
+        regexes=[
+            RegexRule(row["id"], row["niche_id"], row["pattern"])
+            for row in data.get("regexes", [])
+        ],
+        **build_options,
     )
 
 

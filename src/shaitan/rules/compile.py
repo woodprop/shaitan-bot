@@ -2,27 +2,44 @@
 
 Rows are expected to carry ``pattern_normalized`` values already produced by
 ``shaitan.rules.norm.normalize``. A corrupt row fails the build loudly instead of
-silently mis-matching later (D-24). Later plans add stopword and regex parameters to
-``build_ruleset``. Stop-words share the keyword grammar and index (A6).
+silently mis-matching later (D-24). Stop-words share the keyword grammar and index (A6).
+
+Regex rules (D-16 amended by A10, D-20, D-22). Each row is linted and compiled; a row
+that fails either step is skipped and its id is reported in ``Ruleset.skipped_regex_ids``
+(ids only, nothing is logged, A11). The stored pattern is never altered: only the compile
+source has the two yo letters (U+0451, U+0401) replaced by the plain ie letter (U+0435),
+because messages are normalized with yo folded to ie before a regex sees them.
+
+Note on character classes: the rewrite changes the meaning of a class range whose
+endpoint is a yo letter (a range ending at U+0451 becomes a range ending at U+0435). The
+supported spelling is the single-letter form inside a class, for example the Cyrillic
+letter range written up to its last letter followed by the yo letter as its own member.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import Protocol
 
 from .models import (
     ChatNiche,
+    CompiledRegex,
     Keyword,
     Niche,
     PatternIndex,
     PhraseRef,
     Ref,
+    RegexRule,
     Ruleset,
     Stopword,
 )
 from .norm import tokens
+from .regex_lint import DEFAULT_MAX_REGEX_LEN, REGEX_FLAGS, lint_regex
+
+# Compile-time yo rewrite table (D-16, A10), written as code points.
+_YO_REWRITE = {0x0451: 0x0435, 0x0401: 0x0435}
 
 
 class RulesetBuildError(ValueError):
@@ -86,12 +103,26 @@ def _build_index(rows: Iterable[_PatternRow], label: str = "keyword") -> Pattern
     )
 
 
+def _compile_regex(rule: RegexRule, max_regex_len: int) -> CompiledRegex | None:
+    """Lint and compile one regex row; None means the row is skipped (D-20, A1)."""
+    if lint_regex(rule.pattern, max_len=max_regex_len):
+        return None
+    source = rule.pattern.translate(_YO_REWRITE)
+    try:
+        compiled = re.compile(source, REGEX_FLAGS)
+    except (re.error, OverflowError, RecursionError):
+        return None
+    return CompiledRegex(rule.id, rule.pattern, compiled)
+
+
 def build_ruleset(
     *,
     niches: Iterable[Niche],
     chat_niches: Iterable[ChatNiche],
     keywords: Iterable[Keyword],
     stopwords: Iterable[Stopword] = (),
+    regexes: Iterable[RegexRule] = (),
+    max_regex_len: int = DEFAULT_MAX_REGEX_LEN,
 ) -> Ruleset:
     """Compile plain rows into a fully frozen ``Ruleset``."""
     names: dict[int, str] = {}
@@ -134,6 +165,19 @@ def build_ruleset(
         else:
             raise RulesetBuildError(f"stopword {stop.id}: invalid scope {stop.scope!r}")
 
+    compiled_regexes: dict[int, list[CompiledRegex]] = {}
+    skipped: set[int] = set()
+    for rule in regexes:
+        if rule.niche_id not in names:
+            raise RulesetBuildError(
+                f"regex {rule.id} references unknown niche {rule.niche_id}"
+            )
+        compiled = _compile_regex(rule, max_regex_len)
+        if compiled is None:
+            skipped.add(rule.id)
+        else:
+            compiled_regexes.setdefault(rule.niche_id, []).append(compiled)
+
     return Ruleset(
         niche_names=MappingProxyType(names),
         chat_niches=MappingProxyType(
@@ -149,4 +193,11 @@ def build_ruleset(
                 for niche_id, rows in niche_rows.items()
             }
         ),
+        regexes=MappingProxyType(
+            {
+                niche_id: tuple(sorted(rules, key=lambda r: r.rule_id))
+                for niche_id, rules in compiled_regexes.items()
+            }
+        ),
+        skipped_regex_ids=tuple(sorted(skipped)),
     )

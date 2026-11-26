@@ -12,6 +12,10 @@ from collections.abc import Awaitable, Callable, Iterable
 from .models import Evaluation, Match, PatternIndex, Ruleset, VetoedBy
 from .norm import normalize, snippet_around, token_spans
 
+# Regex input cap (D-21 item 1). Serves direct callers and tests; the composition root
+# passes ``settings.rules_max_text_len``. Keywords, phrases and stop-words are not capped.
+DEFAULT_MAX_TEXT_LEN = 4096
+
 
 def _scan(
     index: PatternIndex, spans: tuple[tuple[str, int], ...]
@@ -52,15 +56,27 @@ def _first_stopword(
     return min(rule_id for _, rule_id in hits)
 
 
-def evaluate(ruleset: Ruleset, text: str, niche_ids: Iterable[int]) -> Evaluation:
+def evaluate(
+    ruleset: Ruleset,
+    text: str,
+    niche_ids: Iterable[int],
+    *,
+    max_text_len: int = DEFAULT_MAX_TEXT_LEN,
+) -> Evaluation:
     """Evaluate ``text`` against ``ruleset`` for the requested niches.
+
+    Regexes see the normalized text truncated to ``max_text_len`` characters once per
+    call (D-21); keyword, phrase and stop-word scanning always sees the whole message.
 
     Stop-words veto per niche (D-19 as amended by A6): only a niche that would
     otherwise match is vetoed, a niche-scope stop-word outranks a global one, and
     the lowest stop-word id of the winning scope is reported.
     """
+    if max_text_len < 1:
+        raise ValueError(f"max_text_len must be at least 1, got {max_text_len}")
     norm = normalize(text)
     spans = token_spans(norm)
+    regex_text = norm[:max_text_len]
 
     found: dict[int, dict[tuple[str, int], tuple[str, int]]] = {}
     for niche_id in sorted(set(niche_ids)):
@@ -68,6 +84,10 @@ def evaluate(ruleset: Ruleset, text: str, niche_ids: Iterable[int]) -> Evaluatio
         if index is None:
             continue
         hits = _scan(index, spans)
+        for rule in ruleset.regexes.get(niche_id, ()):
+            hit = rule.compiled.search(regex_text)
+            if hit is not None:
+                hits.setdefault(("regex", rule.rule_id), (rule.pattern, hit.span()[0]))
         if hits:
             found[niche_id] = hits
 
@@ -108,9 +128,15 @@ def evaluate(ruleset: Ruleset, text: str, niche_ids: Iterable[int]) -> Evaluatio
     )
 
 
-def match(ruleset: Ruleset, text: str, niche_ids: Iterable[int]) -> list[Match]:
+def match(
+    ruleset: Ruleset,
+    text: str,
+    niche_ids: Iterable[int],
+    *,
+    max_text_len: int = DEFAULT_MAX_TEXT_LEN,
+) -> list[Match]:
     """The matches of ``evaluate``; the RULE-01 entry point."""
-    return evaluate(ruleset, text, niche_ids).matches
+    return evaluate(ruleset, text, niche_ids, max_text_len=max_text_len).matches
 
 
 class Engine:
@@ -120,7 +146,12 @@ class Engine:
         self,
         loader: Callable[[], Awaitable[Ruleset]] | None,
         ruleset: Ruleset,
+        *,
+        max_text_len: int = DEFAULT_MAX_TEXT_LEN,
     ) -> None:
+        if max_text_len < 1:
+            raise ValueError(f"max_text_len must be at least 1, got {max_text_len}")
+        self._max_text_len = max_text_len
         self._loader = loader
         self._ruleset = ruleset
         self._started = 0
@@ -131,10 +162,10 @@ class Engine:
         return self._ruleset
 
     def evaluate(self, text: str, niche_ids: Iterable[int]) -> Evaluation:
-        return evaluate(self._ruleset, text, niche_ids)
+        return evaluate(self._ruleset, text, niche_ids, max_text_len=self._max_text_len)
 
     def match(self, text: str, niche_ids: Iterable[int]) -> list[Match]:
-        return match(self._ruleset, text, niche_ids)
+        return match(self._ruleset, text, niche_ids, max_text_len=self._max_text_len)
 
     def niches_for_chat(self, chat_id: int) -> tuple[int, ...]:
         return self._ruleset.chat_niches.get(chat_id, ())

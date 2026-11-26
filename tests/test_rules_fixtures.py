@@ -34,7 +34,7 @@ def _engine_for(name: str) -> Engine:
     async def loader():
         return ruleset
 
-    return Engine(loader, ruleset)
+    return Engine(loader, ruleset, **rules_support.load_engine_options(name))
 
 
 def _keyword(rule_id, niche_id, raw, *, is_prefix=False, is_phrase=False):
@@ -126,6 +126,10 @@ async def test_fixture_record(record):
     evaluation = engine.evaluate(text, record["niche_ids"])
     assert rules_support.matches_as_dicts(evaluation) == record["expected_matches"]
     assert rules_support.vetoed_as_dict(evaluation) == record["expected_vetoed_by"]
+    if "expected_skipped_regex_ids" in record:
+        assert (
+            list(evaluation.skipped_regex_ids) == record["expected_skipped_regex_ids"]
+        )
 
     if "reload_to" in record:
         second = rules_support.load_ruleset_file(record["reload_to"])

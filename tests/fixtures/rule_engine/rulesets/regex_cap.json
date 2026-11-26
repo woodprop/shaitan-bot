@@ -1,0 +1,18 @@
+{
+  "niches": [
+    {
+      "id": 1,
+      "name": "cap"
+    }
+  ],
+  "regexes": [
+    {
+      "id": 1,
+      "niche_id": 1,
+      "pattern": "хвост"
+    }
+  ],
+  "engine": {
+    "max_text_len": 30
+  }
+}
