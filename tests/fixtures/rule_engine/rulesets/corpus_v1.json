@@ -1,0 +1,35 @@
+{
+  "niches": [
+    {"id": 1, "name": "repair"},
+    {"id": 2, "name": "web"},
+    {"id": 3, "name": "legal"}
+  ],
+  "chat_niches": [
+    {"chat_id": -1001, "niche_id": 1},
+    {"chat_id": -1001, "niche_id": 2},
+    {"chat_id": -1002, "niche_id": 3}
+  ],
+  "keywords": [
+    {"id": 101, "niche_id": 1, "pattern_raw": "ремонт*", "pattern_normalized": "ремонт", "is_prefix": 1, "is_phrase": 0},
+    {"id": 102, "niche_id": 1, "pattern_raw": "бот", "pattern_normalized": "бот", "is_prefix": 0, "is_phrase": 0},
+    {"id": 103, "niche_id": 1, "pattern_raw": "ищу подрядчика", "pattern_normalized": "ищу подрядчика", "is_prefix": 0, "is_phrase": 1},
+    {"id": 104, "niche_id": 1, "pattern_raw": "окн*", "pattern_normalized": "окн", "is_prefix": 1, "is_phrase": 0},
+    {"id": 105, "niche_id": 1, "pattern_raw": "человек*", "pattern_normalized": "человек", "is_prefix": 1, "is_phrase": 0},
+    {"id": 111, "niche_id": 1, "pattern_raw": "ёлк*", "pattern_normalized": "елк", "is_prefix": 1, "is_phrase": 0},
+    {"id": 106, "niche_id": 2, "pattern_raw": "сайт*", "pattern_normalized": "сайт", "is_prefix": 1, "is_phrase": 0},
+    {"id": 107, "niche_id": 2, "pattern_raw": "бот*", "pattern_normalized": "бот", "is_prefix": 1, "is_phrase": 0},
+    {"id": 109, "niche_id": 2, "pattern_raw": "разработк*", "pattern_normalized": "разработк", "is_prefix": 1, "is_phrase": 0},
+    {"id": 110, "niche_id": 3, "pattern_raw": "юрист*", "pattern_normalized": "юрист", "is_prefix": 1, "is_phrase": 0}
+  ],
+  "stopwords": [
+    {"id": 201, "scope": "niche", "niche_id": 1, "pattern_raw": "реклама", "pattern_normalized": "реклама", "is_prefix": 0, "is_phrase": 0},
+    {"id": 202, "scope": "global", "niche_id": null, "pattern_raw": "бесплатно", "pattern_normalized": "бесплатно", "is_prefix": 0, "is_phrase": 0},
+    {"id": 203, "scope": "niche", "niche_id": 2, "pattern_raw": "спам*", "pattern_normalized": "спам", "is_prefix": 1, "is_phrase": 0},
+    {"id": 204, "scope": "global", "niche_id": null, "pattern_raw": "не надо", "pattern_normalized": "не надо", "is_prefix": 0, "is_phrase": 1}
+  ],
+  "regexes": [
+    {"id": 301, "niche_id": 1, "pattern": "ремонт.*квартир"},
+    {"id": 302, "niche_id": 2, "pattern": "\\d{3}-\\d{4}"},
+    {"id": 303, "niche_id": 3, "pattern": "юрист\\s?по\\s?\\w{1,10}"}
+  ]
+}

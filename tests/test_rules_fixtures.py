@@ -11,10 +11,19 @@ import rules_support
 
 from shaitan.rules.compile import RulesetBuildError, build_ruleset
 from shaitan.rules.engine import Engine
+from shaitan.rules.grammar import (
+    DEFAULT_MIN_KW_LEN,
+    GrammarError,
+    validate_keyword,
+    validate_stopword,
+)
 from shaitan.rules.models import ChatNiche, Keyword, Niche, PhraseRef, Ref
 from shaitan.rules.norm import normalize
+from shaitan.rules.regex_lint import DEFAULT_MAX_REGEX_LEN, lint_regex
 
-RECORDS = rules_support.load_records()
+ALL_RECORDS = rules_support.load_records()
+RECORDS = rules_support.match_records()
+SAVE_CHECKS = rules_support.save_check_records()
 
 
 @pytest.fixture(autouse=True)
@@ -113,9 +122,10 @@ def test_corrupt_rows_fail_the_build_loudly():
 
 
 def test_fixture_records_are_present_and_unique():
-    ids = [record["id"] for record in RECORDS]
+    ids = [record["id"] for record in ALL_RECORDS]
     assert len(ids) >= 4
-    assert len(ids) == len(set(ids))
+    duplicates = sorted({i for i in ids if ids.count(i) > 1})
+    assert not duplicates, f"duplicate fixture record ids: {duplicates}"
 
 
 @pytest.mark.parametrize("record", RECORDS, ids=[r["id"] for r in RECORDS])
@@ -148,6 +158,144 @@ async def test_fixture_record(record):
             rules_support.vetoed_as_dict(after)
             == record["expected_vetoed_by_after_reload"]
         )
+
+
+# --- Harness drift guards (T-02-21, T-02-24) ---------------------------------------
+
+
+def test_every_record_is_routed_to_exactly_one_test():
+    """A record the harness stops collecting would pass as silently as a no-match."""
+    kinds = {record.get("record_type", "match") for record in ALL_RECORDS}
+    assert kinds <= {"match", "save_check"}, f"unknown record_type values: {kinds}"
+    assert len(RECORDS) + len(SAVE_CHECKS) == len(ALL_RECORDS)
+    routed = [r["id"] for r in RECORDS] + [r["id"] for r in SAVE_CHECKS]
+    assert sorted(routed) == sorted(r["id"] for r in ALL_RECORDS)
+
+
+def test_real_directory_records_are_excluded_on_request():
+    without_real = rules_support.load_records(include_real=False)
+    assert len(without_real) <= len(ALL_RECORDS)
+    if not (rules_support.FIXTURE_DIR / "real").exists():
+        assert without_real == ALL_RECORDS
+
+
+@pytest.mark.parametrize("name", rules_support.ruleset_names())
+def test_ruleset_rows_match_production_grammar_and_lint(name):
+    data = rules_support.load_ruleset_json(name)
+    max_regex_len = data.get("engine", {}).get("max_regex_len", DEFAULT_MAX_REGEX_LEN)
+
+    for section, validate in (
+        ("keywords", validate_keyword),
+        ("stopwords", validate_stopword),
+    ):
+        for row in data.get(section, []):
+            where = f"{name}.json {section} id={row['id']}"
+            spec = validate(row["pattern_raw"])
+            assert row["pattern_normalized"] == spec.pattern_normalized, where
+            assert row["is_prefix"] in (0, 1, True, False), where
+            assert bool(row["is_prefix"]) == spec.is_prefix, where
+            assert bool(row["is_phrase"]) == spec.is_phrase, where
+            if section == "stopwords":
+                assert (row["scope"] == "global") == (row["niche_id"] is None), where
+
+    for row in data.get("regexes", []):
+        where = f"{name}.json regexes id={row['id']}"
+        issues = lint_regex(row["pattern"], max_len=max_regex_len)
+        if row.get("expect_lint_failure"):
+            assert issues, f"{where} is flagged expect_lint_failure but lints clean"
+        else:
+            assert not issues, f"{where} fails the lint: {[i.code for i in issues]}"
+
+
+def _rule_index(ruleset_name: str) -> dict[str, dict]:
+    data = rules_support.load_ruleset_json(ruleset_name)
+    return {
+        "keyword": {row["id"]: row for row in data.get("keywords", [])},
+        "regex": {row["id"]: row for row in data.get("regexes", [])},
+        "stopword": {row["id"]: row for row in data.get("stopwords", [])},
+    }
+
+
+def _check_expectation(
+    record_id: str, ruleset_name: str, matches: list[dict], vetoes: dict | None
+) -> None:
+    index = _rule_index(ruleset_name)
+    for match in matches:
+        where = f"{record_id}: {match} in {ruleset_name}"
+        rule_type = match["rule_type"]
+        assert rule_type in {"keyword", "phrase", "regex"}, where
+        table = index["regex" if rule_type == "regex" else "keyword"]
+        assert match["rule_id"] in table, f"{where}: unknown rule_id"
+        row = table[match["rule_id"]]
+        assert row["niche_id"] == match["niche_id"], f"{where}: niche mismatch"
+        if rule_type == "regex":
+            assert row["pattern"] == match["pattern"], where
+        else:
+            assert row["pattern_normalized"] == match["pattern"], where
+            assert bool(row["is_phrase"]) == (rule_type == "phrase"), where
+    for niche_id, veto in (vetoes or {}).items():
+        where = f"{record_id}: veto {niche_id} in {ruleset_name}"
+        assert veto["stopword_id"] in index["stopword"], f"{where}: unknown stopword_id"
+        stopword = index["stopword"][veto["stopword_id"]]
+        assert stopword["scope"] == veto["scope"], where
+        if veto["scope"] == "niche":
+            assert str(stopword["niche_id"]) == niche_id, where
+
+
+def test_expected_rule_ids_resolve_in_the_named_ruleset():
+    known = set(rules_support.ruleset_names())
+    for record in RECORDS:
+        assert record["ruleset_name"] in known, record["id"]
+        _check_expectation(
+            record["id"],
+            record["ruleset_name"],
+            record["expected_matches"],
+            record["expected_vetoed_by"],
+        )
+        if "reload_to" in record:
+            assert record["reload_to"] in known, record["id"]
+            _check_expectation(
+                record["id"],
+                record["reload_to"],
+                record["expected_matches_after_reload"],
+                record["expected_vetoed_by_after_reload"],
+            )
+
+
+def test_match_records_carry_their_mandatory_fields():
+    mandatory = {
+        "id",
+        "niche_ids",
+        "ruleset_name",
+        "expected_matches",
+        "expected_vetoed_by",
+    }
+    for record in RECORDS:
+        missing = mandatory - record.keys()
+        assert not missing, f"{record.get('id')}: missing {sorted(missing)}"
+        assert ("input_text" in record) != ("input_repeat" in record), record["id"]
+        if "reload_to" in record:
+            assert "expected_matches_after_reload" in record, record["id"]
+            assert "expected_vetoed_by_after_reload" in record, record["id"]
+
+
+@pytest.mark.parametrize("record", SAVE_CHECKS, ids=[r["id"] for r in SAVE_CHECKS])
+def test_save_check_record(record):
+    assert record["kind"] in {"keyword", "stopword"}
+    validate = validate_keyword if record["kind"] == "keyword" else validate_stopword
+    min_len = record.get("min_len", DEFAULT_MIN_KW_LEN)
+
+    if record["expected_code"] is not None:
+        with pytest.raises(GrammarError) as raised:
+            validate(record["pattern_raw"], min_len=min_len)
+        assert raised.value.code == record["expected_code"]
+        return
+
+    spec = validate(record["pattern_raw"], min_len=min_len)
+    expected = record["expected_spec"]
+    assert spec.pattern_normalized == expected["pattern_normalized"]
+    assert spec.is_prefix is expected["is_prefix"]
+    assert spec.is_phrase is expected["is_phrase"]
 
 
 # --- Engine behavior ---------------------------------------------------------------

@@ -29,7 +29,25 @@ section carries ``id``, ``scope``, ``niche_id`` (null for global), ``pattern_raw
 ``pattern_normalized``, ``is_prefix`` and ``is_phrase``. An optional ``regexes`` section
 carries ``id``, ``niche_id`` and the raw ``pattern``. An optional top-level ``engine``
 object carries ``max_text_len`` (passed to ``Engine``) and ``max_regex_len`` (passed to
-``build_ruleset``).
+``build_ruleset``). A ``regexes`` row may carry ``"expect_lint_failure": true`` to
+mark a pattern the production lint rejects on purpose (the engine then reports it in
+``Evaluation.skipped_regex_ids``); the drift guard accepts only flagged rows that really
+fail the lint.
+
+Record kinds (``record_type``)::
+
+    match       default when ``record_type`` is absent; goes through the engine test
+    save_check  goes through the grammar validators instead of the engine
+
+A ``save_check`` record carries::
+
+    id, category, note   as for match records
+    kind                 "keyword" or "stopword"
+    pattern_raw          operator text passed to validate_keyword / validate_stopword
+    min_len              optional int, default DEFAULT_MIN_KW_LEN
+    expected_code        GrammarError code, or null when the text must be accepted
+    expected_spec        when expected_code is null: {pattern_normalized, is_prefix,
+                         is_phrase}
 """
 
 from __future__ import annotations
@@ -102,13 +120,44 @@ def load_ruleset_file(name: str) -> Ruleset:
     )
 
 
-def load_records() -> list[dict]:
+def load_records(include_real: bool = True) -> list[dict]:
+    """Every JSONL record; ``include_real=False`` skips a ``real`` directory component."""
     records: list[dict] = []
     for path in sorted(FIXTURE_DIR.glob("**/*.jsonl")):
+        if not include_real and "real" in path.relative_to(FIXTURE_DIR).parts:
+            continue
         for line in path.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 records.append(json.loads(line))
     return records
+
+
+def match_records(include_real: bool = True) -> list[dict]:
+    """Records that go through the engine (``record_type`` absent or ``match``)."""
+    return [
+        record
+        for record in load_records(include_real)
+        if record.get("record_type", "match") == "match"
+    ]
+
+
+def save_check_records(include_real: bool = True) -> list[dict]:
+    """Records that go through the grammar validators."""
+    return [
+        record
+        for record in load_records(include_real)
+        if record.get("record_type") == "save_check"
+    ]
+
+
+def ruleset_names() -> list[str]:
+    """Sorted stem of every ruleset file."""
+    return sorted(path.stem for path in RULESET_DIR.glob("*.json"))
+
+
+def load_ruleset_json(name: str) -> dict:
+    """The raw parsed ruleset file, for guards that inspect rows directly."""
+    return _read_ruleset_file(name)
 
 
 def expand_input(record: dict) -> str:
