@@ -28,14 +28,14 @@ async def _scalar(conn, sql: str):
 
 def test_contract_constants():
     assert DB_FILENAME == "shaitan.db"
-    assert SCHEMA_VERSION == 1
+    assert SCHEMA_VERSION == 2
     assert len(MIGRATIONS) == SCHEMA_VERSION
 
 
-async def test_fresh_db_is_stamped_version_1(tmp_path):
+async def test_fresh_db_is_stamped_version_2(tmp_path):
     conn = await open_db(tmp_path / "state" / DB_FILENAME)  # parent dir is created
     try:
-        assert await _scalar(conn, "PRAGMA user_version") == 1
+        assert await _scalar(conn, "PRAGMA user_version") == 2
     finally:
         await conn.close()
 
@@ -48,9 +48,9 @@ async def test_reopen_keeps_version_and_rows(tmp_path):
 
     conn = await open_db(path)
     try:
-        assert await _scalar(conn, "PRAGMA user_version") == 1
+        assert await _scalar(conn, "PRAGMA user_version") == 2
         assert [c.id for c in await list_chats(conn)] == [-1001]
-        assert await migrate(conn) == 1  # re-running is a no-op
+        assert await migrate(conn) == 2  # re-running is a no-op
     finally:
         await conn.close()
 

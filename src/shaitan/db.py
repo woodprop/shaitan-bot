@@ -28,6 +28,61 @@ MIGRATIONS: tuple[str, ...] = (
         added_at TEXT NOT NULL
     );
     """,
+    # 1 -> 2 (D-23, amended by A3): rule tables. Stop-word uniqueness uses partial
+    # unique indexes because a table-level UNIQUE treats NULL niche_id values as
+    # distinct and would accept two identical global rows.
+    """
+    CREATE TABLE niches (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT    NOT NULL UNIQUE,
+        created_at TEXT    NOT NULL
+    );
+
+    CREATE TABLE chat_niches (
+        chat_id  INTEGER NOT NULL REFERENCES chats(id)  ON DELETE CASCADE,
+        niche_id INTEGER NOT NULL REFERENCES niches(id) ON DELETE CASCADE,
+        PRIMARY KEY (chat_id, niche_id)
+    );
+
+    CREATE TABLE keywords (
+        id                 INTEGER PRIMARY KEY,
+        niche_id           INTEGER NOT NULL REFERENCES niches(id) ON DELETE CASCADE,
+        pattern_raw        TEXT    NOT NULL,
+        pattern_normalized TEXT    NOT NULL,
+        is_prefix          INTEGER NOT NULL CHECK (is_prefix IN (0, 1)),
+        is_phrase          INTEGER NOT NULL CHECK (is_phrase IN (0, 1)),
+        created_at         TEXT    NOT NULL,
+        UNIQUE (niche_id, pattern_normalized, is_prefix, is_phrase)
+    );
+
+    CREATE TABLE stopwords (
+        id                 INTEGER PRIMARY KEY,
+        scope              TEXT    NOT NULL CHECK (scope IN ('global', 'niche')),
+        niche_id           INTEGER REFERENCES niches(id) ON DELETE CASCADE,
+        pattern_raw        TEXT    NOT NULL,
+        pattern_normalized TEXT    NOT NULL,
+        is_prefix          INTEGER NOT NULL CHECK (is_prefix IN (0, 1)),
+        is_phrase          INTEGER NOT NULL CHECK (is_phrase IN (0, 1)),
+        created_at         TEXT    NOT NULL,
+        CHECK ((scope = 'global') = (niche_id IS NULL))
+    );
+
+    CREATE UNIQUE INDEX stopwords_global_pat
+        ON stopwords(pattern_normalized, is_prefix, is_phrase)
+        WHERE scope = 'global';
+
+    CREATE UNIQUE INDEX stopwords_niche_pat
+        ON stopwords(niche_id, pattern_normalized, is_prefix, is_phrase)
+        WHERE scope = 'niche';
+
+    CREATE TABLE regexes (
+        id         INTEGER PRIMARY KEY,
+        niche_id   INTEGER NOT NULL REFERENCES niches(id) ON DELETE CASCADE,
+        pattern    TEXT    NOT NULL,
+        created_at TEXT    NOT NULL,
+        UNIQUE (niche_id, pattern)
+    );
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

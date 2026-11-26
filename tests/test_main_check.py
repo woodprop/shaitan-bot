@@ -57,7 +57,7 @@ def test_valid_environment_creates_db_and_exits_0(run_check, tmp_path):
     assert db_file.exists()
     conn = sqlite3.connect(db_file)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
     finally:
         conn.close()
 

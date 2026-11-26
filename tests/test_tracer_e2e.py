@@ -34,15 +34,15 @@ async def test_allowlisted_messages_become_json_lines(
 ):
     conn = await open_db(tmp_path / "var" / "shaitan.db")
     try:
-        # Migration contract: version 1, exact columns, idempotent re-run.
+        # Migration contract: version 2, exact columns, idempotent re-run.
         async with conn.execute("PRAGMA user_version") as cur:
-            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 1
+            assert (await cur.fetchone())[0] == SCHEMA_VERSION == 2
         async with conn.execute("PRAGMA table_info(chats)") as cur:
             columns = [row[1] for row in await cur.fetchall()]
         assert columns == ["id", "title", "username", "added_at"]
-        assert await migrate(conn) == 1
+        assert await migrate(conn) == 2
         async with conn.execute("PRAGMA user_version") as cur:
-            assert (await cur.fetchone())[0] == 1
+            assert (await cur.fetchone())[0] == 2
 
         await add_chat(conn, ALLOWED_CHAT, "Test Chat", "testchat")
         allowlist = await load_allowlist(conn)
