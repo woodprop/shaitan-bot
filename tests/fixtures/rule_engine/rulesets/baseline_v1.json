@@ -1,0 +1,16 @@
+{
+  "niches": [
+    {"id": 1, "name": "repair"},
+    {"id": 2, "name": "web"}
+  ],
+  "chat_niches": [
+    {"chat_id": -1001, "niche_id": 1},
+    {"chat_id": -1001, "niche_id": 2}
+  ],
+  "keywords": [
+    {"id": 42, "niche_id": 1, "pattern_raw": "ремонт*", "pattern_normalized": "ремонт", "is_prefix": 1, "is_phrase": 0},
+    {"id": 43, "niche_id": 1, "pattern_raw": "бот", "pattern_normalized": "бот", "is_prefix": 0, "is_phrase": 0},
+    {"id": 44, "niche_id": 1, "pattern_raw": "квартир*", "pattern_normalized": "квартир", "is_prefix": 1, "is_phrase": 0},
+    {"id": 51, "niche_id": 2, "pattern_raw": "сайт*", "pattern_normalized": "сайт", "is_prefix": 1, "is_phrase": 0}
+  ]
+}
