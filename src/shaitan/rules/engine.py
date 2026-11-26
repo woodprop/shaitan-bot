@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable
 
-from .models import Evaluation, Match, PatternIndex, Ruleset
+from .models import Evaluation, Match, PatternIndex, Ruleset, VetoedBy
 from .norm import normalize, snippet_around, token_spans
 
 
@@ -42,18 +42,53 @@ def _scan(
     return hits
 
 
+def _first_stopword(
+    index: PatternIndex, spans: tuple[tuple[str, int], ...]
+) -> int | None:
+    """The lowest stop-word id that hits, or None. Rule type does not matter."""
+    hits = _scan(index, spans)
+    if not hits:
+        return None
+    return min(rule_id for _, rule_id in hits)
+
+
 def evaluate(ruleset: Ruleset, text: str, niche_ids: Iterable[int]) -> Evaluation:
-    """Evaluate ``text`` against ``ruleset`` for the requested niches."""
+    """Evaluate ``text`` against ``ruleset`` for the requested niches.
+
+    Stop-words veto per niche (D-19 as amended by A6): only a niche that would
+    otherwise match is vetoed, a niche-scope stop-word outranks a global one, and
+    the lowest stop-word id of the winning scope is reported.
+    """
     norm = normalize(text)
     spans = token_spans(norm)
 
-    found: dict[tuple[int, str, int], tuple[str, int]] = {}
+    found: dict[int, dict[tuple[str, int], tuple[str, int]]] = {}
     for niche_id in sorted(set(niche_ids)):
         index = ruleset.keywords.get(niche_id)
         if index is None:
             continue
-        for (rule_type, rule_id), hit in _scan(index, spans).items():
-            found[(niche_id, rule_type, rule_id)] = hit
+        hits = _scan(index, spans)
+        if hits:
+            found[niche_id] = hits
+
+    vetoed: dict[int, VetoedBy] = {}
+    global_stop_id: int | None = None
+    global_scanned = False
+    for niche_id in list(found):
+        niche_index = ruleset.niche_stop.get(niche_id)
+        niche_stop_id = (
+            _first_stopword(niche_index, spans) if niche_index is not None else None
+        )
+        if niche_stop_id is not None:
+            vetoed[niche_id] = VetoedBy(stopword_id=niche_stop_id, scope="niche")
+            del found[niche_id]
+            continue
+        if not global_scanned:
+            global_stop_id = _first_stopword(ruleset.global_stop, spans)
+            global_scanned = True
+        if global_stop_id is not None:
+            vetoed[niche_id] = VetoedBy(stopword_id=global_stop_id, scope="global")
+            del found[niche_id]
 
     matches = [
         Match(
@@ -63,11 +98,12 @@ def evaluate(ruleset: Ruleset, text: str, niche_ids: Iterable[int]) -> Evaluatio
             pattern=pattern,
             snippet=snippet_around(norm, offset),
         )
-        for (niche_id, rule_type, rule_id), (pattern, offset) in sorted(found.items())
+        for niche_id in sorted(found)
+        for (rule_type, rule_id), (pattern, offset) in sorted(found[niche_id].items())
     ]
     return Evaluation(
         matches=matches,
-        vetoed={},
+        vetoed=vetoed,
         skipped_regex_ids=ruleset.skipped_regex_ids,
     )
 

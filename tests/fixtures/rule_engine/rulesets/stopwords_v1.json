@@ -1,0 +1,23 @@
+{
+  "niches": [
+    {"id": 1, "name": "repair"},
+    {"id": 2, "name": "web"}
+  ],
+  "chat_niches": [
+    {"chat_id": -1001, "niche_id": 1},
+    {"chat_id": -1001, "niche_id": 2}
+  ],
+  "keywords": [
+    {"id": 42, "niche_id": 1, "pattern_raw": "ремонт*", "pattern_normalized": "ремонт", "is_prefix": 1, "is_phrase": 0},
+    {"id": 44, "niche_id": 1, "pattern_raw": "квартир*", "pattern_normalized": "квартир", "is_prefix": 1, "is_phrase": 0},
+    {"id": 45, "niche_id": 1, "pattern_raw": "ищу подрядчика", "pattern_normalized": "ищу подрядчика", "is_prefix": 0, "is_phrase": 1},
+    {"id": 51, "niche_id": 2, "pattern_raw": "сайт*", "pattern_normalized": "сайт", "is_prefix": 1, "is_phrase": 0},
+    {"id": 52, "niche_id": 2, "pattern_raw": "ремонт*", "pattern_normalized": "ремонт", "is_prefix": 1, "is_phrase": 0}
+  ],
+  "stopwords": [
+    {"id": 7, "scope": "niche", "niche_id": 1, "pattern_raw": "реклама", "pattern_normalized": "реклама", "is_prefix": 0, "is_phrase": 0},
+    {"id": 8, "scope": "global", "niche_id": null, "pattern_raw": "бесплатно", "pattern_normalized": "бесплатно", "is_prefix": 0, "is_phrase": 0},
+    {"id": 9, "scope": "niche", "niche_id": 2, "pattern_raw": "спам*", "pattern_normalized": "спам", "is_prefix": 1, "is_phrase": 0},
+    {"id": 10, "scope": "global", "niche_id": null, "pattern_raw": "не надо", "pattern_normalized": "не надо", "is_prefix": 0, "is_phrase": 1}
+  ]
+}

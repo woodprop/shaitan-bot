@@ -22,7 +22,9 @@ Record schema (D-29 as amended by A8)::
 
 Ruleset file schema: ``niches`` ({id, name}), ``chat_niches`` ({chat_id, niche_id})
 and ``keywords`` ({id, niche_id, pattern_raw, pattern_normalized, is_prefix,
-is_phrase}) with the same columns a database row carries.
+is_phrase}) with the same columns a database row carries. An optional ``stopwords``
+section carries ``id``, ``scope``, ``niche_id`` (null for global), ``pattern_raw``,
+``pattern_normalized``, ``is_prefix`` and ``is_phrase``.
 """
 
 from __future__ import annotations
@@ -31,7 +33,14 @@ import json
 from pathlib import Path
 
 from shaitan.rules.compile import build_ruleset
-from shaitan.rules.models import ChatNiche, Evaluation, Keyword, Niche, Ruleset
+from shaitan.rules.models import (
+    ChatNiche,
+    Evaluation,
+    Keyword,
+    Niche,
+    Ruleset,
+    Stopword,
+)
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "rule_engine"
 RULESET_DIR = FIXTURE_DIR / "rulesets"
@@ -54,6 +63,17 @@ def load_ruleset_file(name: str) -> Ruleset:
                 bool(row["is_phrase"]),
             )
             for row in data.get("keywords", [])
+        ],
+        stopwords=[
+            Stopword(
+                row["id"],
+                row["scope"],
+                row["niche_id"],
+                row["pattern_normalized"],
+                bool(row["is_prefix"]),
+                bool(row["is_phrase"]),
+            )
+            for row in data.get("stopwords", [])
         ],
     )
 
