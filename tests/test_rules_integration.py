@@ -21,13 +21,16 @@ from shaitan.rules.load import make_sqlite_loader
 CHAT = -1001234567890
 
 
-async def build_engine(conn, settings: StateSettings) -> Engine:
+async def build_engine(settings: StateSettings) -> Engine:
     """Composition-root shape that Phase 3 must copy.
 
     Two settings-bearing call forms (CONTEXT Integration Points): the loader receives the
-    settings (regex length limit) and the Engine receives ``max_text_len`` explicitly.
+    settings (regex length limit) and the Engine receives ``max_text_len`` explicitly. The
+    loader gets the database path, never the writer connection (W1): it opens its own
+    short-lived read connection on every reload, so the tests below keep a writer
+    connection open next to it, as the live service does.
     """
-    loader = make_sqlite_loader(conn, settings)
+    loader = make_sqlite_loader(settings.db_path, settings)
     return Engine(loader, await loader(), max_text_len=settings.rules_max_text_len)
 
 
@@ -80,7 +83,7 @@ async def test_cli_seeded_database_matches_vetoes_and_reloads(state):
     conn = await open_db(state / DB_FILENAME)
     try:
         settings = StateSettings(_env_file=None)
-        engine = await build_engine(conn, settings)
+        engine = await build_engine(settings)
 
         niches = engine.niches_for_chat(CHAT)
         assert niches == (1, 2)
@@ -194,12 +197,12 @@ async def test_max_regex_len_reaches_the_loader(state, clean_env, capsys):
 
     conn = await open_db(state / DB_FILENAME)
     try:
-        wide_engine = await build_engine(conn, wide)
+        wide_engine = await build_engine(wide)
         assert wide_engine.ruleset.skipped_regex_ids == ()
         wide_result = wide_engine.evaluate(message, [1])
         assert [m.rule_type for m in wide_result.matches] == ["keyword", "regex"]
 
-        narrow_engine = await build_engine(conn, narrow)
+        narrow_engine = await build_engine(narrow)
         assert narrow_engine.ruleset.skipped_regex_ids == (regex_id,)
         narrow_result = narrow_engine.evaluate(message, [1])
         assert [m.rule_type for m in narrow_result.matches] == ["keyword"]
@@ -217,12 +220,12 @@ async def test_max_text_len_reaches_the_engine(state, clean_env):
     conn = await open_db(state / DB_FILENAME)
     try:
         clean_env.setenv("RULES_MAX_TEXT_LEN", "50")
-        capped = await build_engine(conn, StateSettings(_env_file=None))
+        capped = await build_engine(StateSettings(_env_file=None))
         capped_types = [m.rule_type for m in capped.evaluate(message, [1]).matches]
         assert capped_types == ["keyword"]
 
         clean_env.delenv("RULES_MAX_TEXT_LEN")
-        default = await build_engine(conn, StateSettings(_env_file=None))
+        default = await build_engine(StateSettings(_env_file=None))
         default_types = [m.rule_type for m in default.evaluate(message, [1]).matches]
         assert default_types == ["keyword", "regex"]
     finally:
