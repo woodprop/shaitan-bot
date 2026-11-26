@@ -128,14 +128,31 @@ def test_fixture_records_are_present_and_unique():
     assert not duplicates, f"duplicate fixture record ids: {duplicates}"
 
 
+def _failure_tag(record: dict) -> str:
+    """Prefix for assertion messages so a failing record names its category.
+
+    A failing ``morphology_known_gaps`` record means the documented prefix-wildcard
+    limit moved (a deliberate engine change or a regression), which is not an ordinary
+    matching bug; the tag says so.
+    """
+    tag = f"[{record.get('category', 'uncategorized')}] {record['id']}"
+    if record.get("category") == "morphology_known_gaps":
+        tag += (
+            ": KNOWN MORPHOLOGY GAP CHANGED, re-read RESEARCH Morphology before editing"
+        )
+    return tag
+
+
 @pytest.mark.parametrize("record", RECORDS, ids=[r["id"] for r in RECORDS])
 async def test_fixture_record(record):
     engine = _engine_for(record["ruleset_name"])
     text = rules_support.expand_input(record)
 
+    tag = _failure_tag(record)
+
     evaluation = engine.evaluate(text, record["niche_ids"])
-    assert rules_support.matches_as_dicts(evaluation) == record["expected_matches"]
-    assert rules_support.vetoed_as_dict(evaluation) == record["expected_vetoed_by"]
+    assert rules_support.matches_as_dicts(evaluation) == record["expected_matches"], tag
+    assert rules_support.vetoed_as_dict(evaluation) == record["expected_vetoed_by"], tag
     if "expected_skipped_regex_ids" in record:
         assert (
             list(evaluation.skipped_regex_ids) == record["expected_skipped_regex_ids"]
