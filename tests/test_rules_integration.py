@@ -124,3 +124,106 @@ async def test_cli_seeded_database_matches_vetoes_and_reloads(state):
         assert [m.rule_id for m in engine.match("нужна разработка", niches)] == [3]
     finally:
         await conn.close()
+
+
+# --- Settings threading with non-default values (CONTEXT Integration Points) ----------
+
+
+async def keyword_rows(capsys) -> list[str]:
+    capsys.readouterr()
+    await cli("keywords", "list")
+    return capsys.readouterr().out.splitlines()
+
+
+async def test_min_kw_len_reaches_the_cli_save_path(state, clean_env, capsys):
+    await cli("niches", "add", "repair")
+
+    clean_env.setenv("RULES_MIN_KW_LEN", "4")
+    capsys.readouterr()
+    await cli("keywords", "add", "repair", "сад*", expect=2)
+    assert "too_short" in capsys.readouterr().err
+    assert await keyword_rows(capsys) == []
+
+    await cli("keywords", "add", "repair", "ремонт*")
+    assert len(await keyword_rows(capsys)) == 1
+
+    clean_env.delenv("RULES_MIN_KW_LEN")
+    await cli("keywords", "add", "repair", "сад*")
+    assert len(await keyword_rows(capsys)) == 2
+
+
+def long_regex(letter: str) -> str:
+    """A lint-clean 300-character regex, built here so no 300-character literal is written."""
+    pattern = "ремонт.*" + letter * 292
+    assert len(pattern) == 300
+    return pattern
+
+
+async def test_max_regex_len_reaches_the_cli_save_path(state, clean_env, capsys):
+    await cli("niches", "add", "repair")
+
+    clean_env.setenv("RULES_MAX_REGEX_LEN", "400")
+    await cli("regexes", "add", "repair", long_regex("а"))
+
+    clean_env.delenv("RULES_MAX_REGEX_LEN")
+    capsys.readouterr()
+    await cli("regexes", "add", "repair", long_regex("б"), expect=2)
+    assert "too_long" in capsys.readouterr().err
+
+    capsys.readouterr()
+    await cli("regexes", "list")
+    assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+async def test_max_regex_len_reaches_the_loader(state, clean_env, capsys):
+    message = "ремонт " + "а" * 292
+    await cli("niches", "add", "repair")
+    await cli("keywords", "add", "repair", "ремонт*")
+    clean_env.setenv("RULES_MAX_REGEX_LEN", "400")
+    await cli("regexes", "add", "repair", long_regex("а"))
+    wide = StateSettings(_env_file=None)
+    assert wide.rules_max_regex_len == 400
+
+    clean_env.delenv("RULES_MAX_REGEX_LEN")
+    narrow = StateSettings(_env_file=None)
+    assert narrow.rules_max_regex_len == 200
+
+    capsys.readouterr()
+    await cli("regexes", "list")
+    regex_id = int(capsys.readouterr().out.splitlines()[0].split("	")[0])
+
+    conn = await open_db(state / DB_FILENAME)
+    try:
+        wide_engine = await build_engine(conn, wide)
+        assert wide_engine.ruleset.skipped_regex_ids == ()
+        wide_result = wide_engine.evaluate(message, [1])
+        assert [m.rule_type for m in wide_result.matches] == ["keyword", "regex"]
+
+        narrow_engine = await build_engine(conn, narrow)
+        assert narrow_engine.ruleset.skipped_regex_ids == (regex_id,)
+        narrow_result = narrow_engine.evaluate(message, [1])
+        assert [m.rule_type for m in narrow_result.matches] == ["keyword"]
+        assert narrow_result.skipped_regex_ids == (regex_id,)
+    finally:
+        await conn.close()
+
+
+async def test_max_text_len_reaches_the_engine(state, clean_env):
+    await cli("niches", "add", "repair")
+    await cli("keywords", "add", "repair", "сайт*")
+    await cli("regexes", "add", "repair", "хвост")
+    message = "а" * 60 + " хвост сайт"
+
+    conn = await open_db(state / DB_FILENAME)
+    try:
+        clean_env.setenv("RULES_MAX_TEXT_LEN", "50")
+        capped = await build_engine(conn, StateSettings(_env_file=None))
+        capped_types = [m.rule_type for m in capped.evaluate(message, [1]).matches]
+        assert capped_types == ["keyword"]
+
+        clean_env.delenv("RULES_MAX_TEXT_LEN")
+        default = await build_engine(conn, StateSettings(_env_file=None))
+        default_types = [m.rule_type for m in default.evaluate(message, [1]).matches]
+        assert default_types == ["keyword", "regex"]
+    finally:
+        await conn.close()
