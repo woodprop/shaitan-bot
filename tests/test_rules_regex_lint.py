@@ -145,3 +145,117 @@ def test_parser_node_names_are_pinned():
     assert "backreference" in codes(r"(a)\1")
     assert "unbounded_in_lookaround" in codes(r"(?=\w+)b")
     assert "alternation_in_repeat" in codes("(foo|bar)+")
+
+
+# --- measured-gap reasons i, j, k (D-21 amended 2026-11-26) ---------------------------
+
+MEASURED_GAP_ROWS = [
+    ("(?:a{1,10}){1,10}x", "nested_variable_repeat"),
+    ("(?:a{0,100}){0,100}b", "nested_variable_repeat"),
+    (r"(?:\d+\s?){1,5}", "nested_variable_repeat"),
+    ("a+.{0,100}x", "repeat_cost_too_high"),
+    ("a{0,30}a{0,30}a{0,30}x", "repeat_cost_too_high"),
+    ("a{0,10}a{0,10}a{0,10}a{0,10}x", "repeat_cost_too_high"),
+    ("a{0,100}a{0,100}a{0,100}x", "repeat_cost_too_high"),
+    ("a*", "matches_empty_string"),
+    (r"\d*", "matches_empty_string"),
+    ("(?:)", "matches_empty_string"),
+    ("", "matches_empty_string"),
+]
+
+
+@pytest.mark.parametrize(("pattern", "code"), MEASURED_GAP_ROWS)
+def test_measured_gap_shapes_are_rejected(pattern, code):
+    assert code in codes(pattern)
+
+
+def test_exact_codes_for_the_documented_gap_shapes():
+    assert codes("a+.{0,100}x") == ["repeat_cost_too_high"]
+    assert codes("(?:a{1,10}){1,10}x") == ["nested_variable_repeat"]
+    assert codes("a*") == ["matches_empty_string"]
+
+
+DOCUMENTED_ACCEPTED_SHAPES = [
+    "a{0,100}a{0,100}x",
+    r"\w+\d",
+    "ремонт.*квартир",
+    r"\w{1,30}x",
+    "a+b",
+    r"\w+\s?\d",
+    r"(?:\d{3}-){3}",
+]
+
+
+@pytest.mark.parametrize("pattern", DOCUMENTED_ACCEPTED_SHAPES)
+def test_documented_shapes_stay_accepted(pattern):
+    assert lint_regex(pattern) == []
+
+
+# --- reason l: non_normalized_literal -------------------------------------------------
+
+_REMONT_HEAD = chr(0x0440) + chr(0x0435)
+_REMONT_TAIL = chr(0x043C) + chr(0x043E) + chr(0x043D) + chr(0x0442)
+_FULL_WIDTH_REMONT = "".join(
+    chr(c) for c in (0xFF52, 0xFF45, 0xFF4D, 0xFF4F, 0xFF4E, 0xFF54)
+)
+
+NON_NORMALIZED = [
+    _FULL_WIDTH_REMONT + r"\d{3}",  # full-width letters
+    _REMONT_HEAD + chr(0x200B) + _REMONT_TAIL,  # zero-width space
+    _REMONT_HEAD + chr(0x00AD) + _REMONT_TAIL,  # soft hyphen
+    _REMONT_HEAD + chr(0x0301) + _REMONT_TAIL,  # combining acute
+    _REMONT_HEAD
+    + _REMONT_TAIL
+    + r"\s?"
+    + chr(0x0438)
+    + chr(0x0306),  # decomposed short i
+    chr(0x2116) + r"\d{3}",  # numero sign
+]
+
+
+@pytest.mark.parametrize("pattern", NON_NORMALIZED, ids=ascii)
+def test_non_normalized_source_is_rejected_with_only_that_code(pattern):
+    issues = lint_regex(pattern)
+    assert [i.code for i in issues] == ["non_normalized_literal"]
+    assert "canonical form" in issues[0].message
+
+
+NORMALIZATION_EXEMPT = [
+    r"САЙТ\s?под\s?ключ",
+    "Ремонт.*Квартир",
+    "РЕМОНТ",
+    "ёж",
+    "Ёж",
+    "[а-яё]+",
+    r"\D\d{3}x",
+]
+
+
+@pytest.mark.parametrize("pattern", NORMALIZATION_EXEMPT, ids=ascii)
+def test_case_yo_and_escapes_are_exempt(pattern):
+    assert lint_regex(pattern) == []
+
+
+# --- timing guard (ROADMAP criterion 4) -----------------------------------------------
+
+HOSTILE_TEXTS = {
+    "cyrillic": "я" * 4096,
+    "latin": "a" * 4096,
+    "near_miss": "a" * 4095 + "!",
+    "spaces": " " * 4096,
+    "repeated_word": ("ремонт " * 800)[:4096],
+}
+TIME_BOUND_SECONDS = 3.0
+
+
+@pytest.mark.parametrize("pattern", DOCUMENTED_ACCEPTED_SHAPES)
+@pytest.mark.parametrize("label", sorted(HOSTILE_TEXTS))
+def test_accepted_shapes_finish_within_the_guard(pattern, label):
+    assert lint_regex(pattern) == [], "guard must only time accepted shapes"
+    text = HOSTILE_TEXTS[label]
+    assert len(text) == 4096
+    compiled = re.compile(pattern, REGEX_FLAGS)
+    start = time.perf_counter()
+    compiled.search(text)
+    elapsed = time.perf_counter() - start
+    assert elapsed < TIME_BOUND_SECONDS, f"{pattern!r} on {label} took {elapsed:.2f}s"
