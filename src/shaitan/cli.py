@@ -348,10 +348,9 @@ async def _resolve_niche(conn: aiosqlite.Connection, ref: str) -> int:
 
 
 async def _chats_add(
-    chat_id: int, title: str | None, username: str | None
+    settings: StateSettings, chat_id: int, title: str | None, username: str | None
 ) -> str | None:
     """Upsert the chat and return the title that ended up stored."""
-    settings = StateSettings()
     conn = await open_db(settings.db_path)
     try:
         # add_chat overwrites title/username, so keep stored values the operator omitted.
@@ -365,8 +364,7 @@ async def _chats_add(
         await conn.close()
 
 
-async def _chats_list() -> list[str]:
-    settings = StateSettings()
+async def _chats_list(settings: StateSettings) -> list[str]:
     conn = await open_db(settings.db_path)
     try:
         chats = await list_chats(conn)
@@ -376,18 +374,20 @@ async def _chats_list() -> list[str]:
 
 
 def _cmd_chats_add(args: argparse.Namespace) -> int:
+    settings = _load_settings()
     try:
         chat_id = normalize_chat_id(args.chat)
         username = _normalize_username(args.username)
     except ChatIdError as exc:
         raise _CliError(str(exc)) from None
-    title = asyncio.run(_chats_add(chat_id, args.title, username))
+    title = asyncio.run(_chats_add(settings, chat_id, args.title, username))
     print(f"added chat id={chat_id} title={_tsv_field(title)}")
     return 0
 
 
 def _cmd_chats_list(args: argparse.Namespace) -> int:
-    for line in asyncio.run(_chats_list()):
+    settings = _load_settings()
+    for line in asyncio.run(_chats_list(settings)):
         print(line)
     return 0
 

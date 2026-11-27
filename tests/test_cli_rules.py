@@ -312,6 +312,30 @@ def test_invalid_rule_setting_is_named_without_a_traceback(state, capsys, monkey
     assert "RULES_MIN_KW_LEN" in err_of(capsys)
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["chats", "list"],
+        ["chats", "add", "-1001", "--title", "T"],
+        ["niches", "list"],
+        ["niches", "mappings"],
+    ],
+)
+def test_invalid_rule_setting_is_handled_across_subcommands(
+    state, capsys, monkeypatch, argv
+):
+    # Every sub-command must route StateSettings construction through _load_settings,
+    # so an invalid RULES_* value is reported by name (no pydantic traceback, no value
+    # echo, exit 2) regardless of which sub-command the operator ran. Regression for
+    # chats/* which previously built StateSettings() directly and leaked the value.
+    monkeypatch.setenv("RULES_MIN_KW_LEN", "0")
+    assert main(argv) == 2
+    err = err_of(capsys)
+    assert "RULES_MIN_KW_LEN" in err
+    assert "Traceback" not in err
+    assert "'0'" not in err
+
+
 def test_hostile_text_is_stored_verbatim(state, capsys):
     name = "we'rd\"; DROP TABLE niches;--"
     assert main(["niches", "add", name]) == 0
