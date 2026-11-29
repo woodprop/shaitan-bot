@@ -246,3 +246,151 @@ def test_checker_detects_forbidden_identifiers_in_every_form():
 def test_checker_detects_start_call():
     tree = ast.parse("async def f(client):\n    await client.start()\n")
     assert start_call_hits(tree) == [(2, "start")]
+
+
+# --- all three ingest handlers are non-blocking, SQLite-free and network-free ---------------
+
+HANDLER_NAMES = ("on_new_message", "on_edit", "on_delete")
+
+# Calls that would reach the network or the database from inside the dispatch loop (D-48).
+NETWORK_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "get_sender",
+        "get_chat",
+        "get_entity",
+        "get_input_sender",
+        "get_input_chat",
+        "get_input_entity",
+        "get_me",
+        "iter_messages",
+        "get_messages",
+        "download_media",
+    }
+)
+SQL_CALL_NAMES: frozenset[str] = frozenset(
+    {"execute", "executemany", "executescript", "commit", "cursor"}
+)
+SQL_MODULES: frozenset[str] = frozenset({"sqlite3", "aiosqlite"})
+
+
+def await_hits(func: ast.AST) -> list[tuple[int, str]]:
+    """(line, node type) for every Await, AsyncFor and AsyncWith inside ``func``."""
+    return [
+        (node.lineno, type(node).__name__)
+        for node in ast.walk(func)
+        if isinstance(node, ast.Await | ast.AsyncFor | ast.AsyncWith)
+    ]
+
+
+def called_name_hits(tree: ast.AST, names: frozenset[str]) -> list[tuple[int, str]]:
+    """(line, name) for every call whose callee name is in ``names``."""
+    return [
+        (node.lineno, name)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and (name := _call_name(node)) in names
+    ]
+
+
+def imported_module_hits(tree: ast.AST, modules: frozenset[str]) -> list[tuple[int, str]]:
+    """(line, module) for every import of a module whose top-level package is in ``modules``."""
+    hits: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            hits.extend(
+                (node.lineno, alias.name)
+                for alias in node.names
+                if alias.name.split(".")[0] in modules
+            )
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in modules:
+            hits.append((node.lineno, node.module or ""))
+    return hits
+
+
+@pytest.mark.parametrize("name", HANDLER_NAMES)
+def test_ingest_handler_is_an_async_function_without_await(name):
+    handler = find_function(_parse(INGEST_PY), name)
+    assert handler is not None, f"{name} must be an async def in ingest.py"
+    offenders = await_hits(handler)
+    assert not offenders, f"{name} must stay synchronous in body: {offenders}"
+
+
+def test_ingest_module_has_no_sqlite_import_or_call():
+    tree = _parse(INGEST_PY)
+    assert imported_module_hits(tree, SQL_MODULES) == []
+    assert called_name_hits(tree, SQL_CALL_NAMES) == []
+
+
+def test_ingest_module_makes_no_entity_or_message_fetch():
+    assert called_name_hits(_parse(INGEST_PY), NETWORK_CALL_NAMES) == []
+
+
+def test_register_edit_delete_attaches_edited_and_deleted_builders_once():
+    func = find_function(_parse(INGEST_PY), "register_edit_delete", ast.FunctionDef)
+    assert func is not None, "register_edit_delete not found in ingest.py"
+
+    add_calls = [
+        n
+        for n in ast.walk(func)
+        if isinstance(n, ast.Call) and _call_name(n) == "add_event_handler"
+    ]
+    assert len(add_calls) == 2, "register_edit_delete must call add_event_handler twice"
+    for call in add_calls:
+        assert len(call.args) == 2, "add_event_handler takes exactly (handler, builder)"
+        assert call.keywords == [], "add_event_handler must pass no keyword arguments"
+
+    for builder in ("MessageEdited", "MessageDeleted"):
+        calls = [
+            n
+            for n in ast.walk(func)
+            if isinstance(n, ast.Call) and _call_name(n) == builder
+        ]
+        assert len(calls) == 1, f"register_edit_delete must build exactly one {builder}()"
+        assert calls[0].args == [] and calls[0].keywords == [], f"{builder}() must be bare"
+
+
+def test_checker_detects_await_in_handler():
+    tree = ast.parse(
+        "async def on_edit(event):\n"
+        "    await queue.put(1)\n"
+        "    async with lock:\n"
+        "        pass\n"
+        "    async for x in y:\n"
+        "        pass\n"
+    )
+    assert {kind for _line, kind in await_hits(tree)} == {"Await", "AsyncWith", "AsyncFor"}
+
+
+def test_checker_detects_sqlite_imports_and_calls():
+    tree = ast.parse(
+        "import sqlite3\n"
+        "import aiosqlite.core\n"
+        "from sqlite3 import connect\n"
+        "def f(conn):\n"
+        "    conn.execute('x')\n"
+        "    conn.commit()\n"
+    )
+    assert [m for _l, m in imported_module_hits(tree, SQL_MODULES)] == [
+        "sqlite3",
+        "aiosqlite.core",
+        "sqlite3",
+    ]
+    assert {name for _l, name in called_name_hits(tree, SQL_CALL_NAMES)} == {
+        "execute",
+        "commit",
+    }
+
+
+def test_checker_detects_entity_and_message_fetch_calls():
+    tree = ast.parse(
+        "async def f(event, client):\n"
+        "    await event.get_sender()\n"
+        "    await client.get_input_entity(1)\n"
+        "    await client.get_me()\n"
+        "    client.iter_messages(1)\n"
+    )
+    assert {name for _l, name in called_name_hits(tree, NETWORK_CALL_NAMES)} == {
+        "get_sender",
+        "get_input_entity",
+        "get_me",
+        "iter_messages",
+    }

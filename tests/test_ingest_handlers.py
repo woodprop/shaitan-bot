@@ -11,15 +11,32 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from lead_support import CHAT, OTHER_CHAT, fixed_clock
+from lead_support import (
+    CHAT,
+    OTHER_CHAT,
+    build_engine,
+    fetch_all,
+    fixed_clock,
+    seed_basic,
+)
+from telethon import events
 from telethon.tl import types
 
-from shaitan.db import Chat
-from shaitan.ingest import RECORD_FIELDS, make_handler
-from shaitan.lead import audit
+from shaitan.config import StateSettings
+from shaitan.db import DB_FILENAME, Chat
+from shaitan.ingest import (
+    RECORD_FIELDS,
+    make_delete_handler,
+    make_edit_handler,
+    make_handler,
+    register_edit_delete,
+    register_ingest,
+)
+from shaitan.lead import audit, store
 from shaitan.lead.hygiene import Reason
-from shaitan.lead.items import AuditOnly, IngestedMessage
+from shaitan.lead.items import WORKER_STOP, AuditOnly, IngestedMessage
 from shaitan.lead.spool import Spool
+from shaitan.lead.worker import run_worker
 
 EVENT_DATE = datetime(2026, 11, 23, 10, 0, 0, 123456, tzinfo=UTC)
 NOW = EVENT_DATE + timedelta(seconds=5)
@@ -368,3 +385,208 @@ async def test_queue_less_handler_keeps_phase_1_behavior(make_event):
 def test_handler_is_a_coroutine_function():
     handler = make_handler(_allowlist(), queue=asyncio.Queue(), max_age_s=MAX_AGE_S)
     assert inspect.iscoroutinefunction(handler)
+
+
+# --- edit and delete handlers ----------------------------------------------------------
+
+
+def _edit_event(chat_id: int, message_id: int, text: str | None, sender_id: int | None = 111):
+    message = SimpleNamespace(id=message_id, message=text)
+    return SimpleNamespace(chat_id=chat_id, sender_id=sender_id, message=message)
+
+
+def _delete_event(chat_id: int | None, deleted_ids: list[int]):
+    return SimpleNamespace(chat_id=chat_id, deleted_ids=deleted_ids)
+
+
+async def test_edit_in_allowlisted_chat_enqueues_one_edit_seen():
+    queue: asyncio.Queue = asyncio.Queue()
+    await make_edit_handler(_allowlist(), queue=queue)(_edit_event(CHAT, 5, "abcdef"))
+
+    (item,) = _drain(queue)
+    assert item == AuditOnly("edit_seen", CHAT, 5, 111, audit.edit_seen(6))
+    assert json.loads(item.details) == {"new_len": 6}
+
+
+async def test_edit_without_text_records_length_zero():
+    queue: asyncio.Queue = asyncio.Queue()
+    handler = make_edit_handler(_allowlist(), queue=queue)
+    await handler(_edit_event(CHAT, 5, None))
+    await handler(_edit_event(CHAT, 6, ""))
+    assert [json.loads(i.details) for i in _drain(queue)] == [{"new_len": 0}, {"new_len": 0}]
+
+
+async def test_edit_in_foreign_chat_enqueues_nothing():
+    queue: asyncio.Queue = asyncio.Queue()
+    await make_edit_handler(_allowlist(), queue=queue)(_edit_event(OTHER_CHAT, 5, "abc"))
+    assert queue.empty()
+
+
+async def test_edit_handler_never_queues_an_ingested_message():
+    queue: asyncio.Queue = asyncio.Queue()
+    handler = make_edit_handler(_allowlist(), queue=queue)
+    await handler(_edit_event(CHAT, 5, SECRET))
+    items = _drain(queue)
+    assert items
+    assert all(isinstance(item, AuditOnly) for item in items)
+
+
+async def test_delete_in_allowlisted_chat_enqueues_one_delete_seen():
+    queue: asyncio.Queue = asyncio.Queue()
+    await make_delete_handler(_allowlist(), queue=queue)(_delete_event(CHAT, [9, 3, 7]))
+
+    (item,) = _drain(queue)
+    assert item == AuditOnly("delete_seen", CHAT, None, None, audit.delete_seen([9, 3, 7]))
+    assert json.loads(item.details) == {"message_ids": [9, 3, 7]}
+
+
+async def test_delete_without_chat_id_is_recorded():
+    queue: asyncio.Queue = asyncio.Queue()
+    await make_delete_handler(_allowlist(), queue=queue)(_delete_event(None, [4]))
+    (item,) = _drain(queue)
+    assert item == AuditOnly("delete_seen", None, None, None, audit.delete_seen([4]))
+
+
+async def test_delete_in_known_foreign_chat_enqueues_nothing():
+    queue: asyncio.Queue = asyncio.Queue()
+    await make_delete_handler(_allowlist(), queue=queue)(_delete_event(OTHER_CHAT, [4]))
+    assert queue.empty()
+
+
+async def test_edit_and_delete_handlers_log_ids_only(caplog):
+    caplog.set_level(logging.DEBUG, logger="shaitan.ingest")
+    queue: asyncio.Queue = asyncio.Queue()
+    await make_edit_handler(_allowlist(), queue=queue)(_edit_event(CHAT, 5, SECRET))
+    await make_delete_handler(_allowlist(), queue=queue)(_delete_event(CHAT, [5]))
+    records = [r for r in caplog.records if r.name == "shaitan.ingest"]
+    assert records
+    assert all(r.levelno == logging.DEBUG for r in records)
+    assert SECRET not in caplog.text
+
+
+def test_edit_and_delete_handlers_are_coroutine_functions():
+    edit = make_edit_handler(_allowlist(), queue=asyncio.Queue())
+    delete = make_delete_handler(_allowlist(), queue=asyncio.Queue())
+    assert inspect.iscoroutinefunction(edit)
+    assert inspect.iscoroutinefunction(delete)
+
+
+class _RecordingClient:
+    def __init__(self):
+        self.calls: list[tuple[object, object, dict]] = []
+
+    def add_event_handler(self, callback, event=None, **kwargs):
+        self.calls.append((callback, event, kwargs))
+
+
+def test_register_edit_delete_attaches_two_bare_builders():
+    client = _RecordingClient()
+    edit, delete = register_edit_delete(client, _allowlist(), queue=asyncio.Queue())
+
+    assert len(client.calls) == 2
+    (edit_cb, edit_builder, edit_kw), (delete_cb, delete_builder, delete_kw) = client.calls
+    assert edit_cb is edit
+    assert delete_cb is delete
+    assert type(edit_builder) is events.MessageEdited
+    assert type(delete_builder) is events.MessageDeleted
+    assert edit_kw == {} and delete_kw == {}
+    # Bare builders: no chats filter.
+    assert edit_builder.chats is None and delete_builder.chats is None
+
+
+def test_register_ingest_still_attaches_one_bare_new_message():
+    client = _RecordingClient()
+    handler = register_ingest(client, _allowlist(), queue=asyncio.Queue(), max_age_s=MAX_AGE_S)
+    assert len(client.calls) == 1
+    callback, builder, kwargs = client.calls[0]
+    assert callback is handler
+    assert type(builder) is events.NewMessage
+    assert kwargs == {}
+
+
+# --- end to end: INGEST-03 and INGEST-04 -----------------------------------------------
+
+
+async def test_noise_creates_no_lead_and_edits_and_deletes_leave_the_lead_alone(
+    tmp_path, make_event
+):
+    settings = StateSettings(_env_file=None, state_dir=tmp_path)
+    conn = await store.open_writer(tmp_path / DB_FILENAME)
+    try:
+        await seed_basic(conn)
+        engine = await build_engine(tmp_path / DB_FILENAME, settings)
+        lock = asyncio.Lock()
+        queue: asyncio.Queue = asyncio.Queue()
+        clock_now = fixed_clock(NOW)
+        allowlist = _allowlist()
+        handler = make_handler(
+            allowlist, queue=queue, max_age_s=MAX_AGE_S, now=clock_now, out=io.StringIO()
+        )
+        edit_handler = make_edit_handler(allowlist, queue=queue)
+        delete_handler = make_delete_handler(allowlist, queue=queue)
+
+        text = "Нужен ремонт квартиры"
+        forwarded = SimpleNamespace(
+            chat_id=CHAT,
+            sender_id=111,
+            message=types.Message(
+                id=105,
+                peer_id=types.PeerChannel(1234567890),
+                date=EVENT_DATE,
+                message=text,
+                fwd_from=types.MessageFwdHeader(date=EVENT_DATE),
+            ),
+        )
+        noise = [
+            make_event(CHAT, 101, text, out=True),
+            make_event(CHAT, 102, text, bot=True),
+            _real_service_event(103),
+            make_event(CHAT, 104, ""),
+            forwarded,
+            make_event(CHAT, 106, text, date=NOW - timedelta(seconds=MAX_AGE_S + 60)),
+        ]
+        for event in noise:
+            await handler(event)
+        await handler(make_event(CHAT, 200, text))
+        queue.put_nowait(WORKER_STOP)
+        await run_worker(conn, engine, queue, settings, lock, now=clock_now)
+
+        lead_sql = "SELECT * FROM leads ORDER BY lead_id"
+        leads = await fetch_all(conn, lead_sql)
+        assert len(leads) == 1
+        assert leads[0][5] == 200
+        hygiene_rows = await fetch_all(
+            conn,
+            "SELECT chat_id, message_id, details FROM match_audit "
+            "WHERE event_type = 'hygiene_filtered' ORDER BY id",
+        )
+        assert [(row[0], row[1]) for row in hygiene_rows] == [
+            (CHAT, message_id) for message_id in (101, 102, 103, 104, 105, 106)
+        ]
+        assert [json.loads(row[2])["reason"] for row in hygiene_rows] == [
+            "own",
+            "bot",
+            "service",
+            "empty_or_media_only",
+            "forwarded",
+            "too_old",
+        ]
+
+        edited = "Нужен ремонт квартиры срочно"
+        await edit_handler(_edit_event(CHAT, 200, edited))
+        await delete_handler(_delete_event(CHAT, [200]))
+        queue.put_nowait(WORKER_STOP)
+        await run_worker(conn, engine, queue, settings, lock, now=clock_now)
+
+        assert await fetch_all(conn, lead_sql) == leads
+        extra = await fetch_all(
+            conn,
+            "SELECT event_type, chat_id, message_id, details FROM match_audit "
+            "WHERE event_type IN ('edit_seen', 'delete_seen') ORDER BY id",
+        )
+        assert extra == [
+            ("edit_seen", CHAT, 200, audit.edit_seen(len(edited))),
+            ("delete_seen", CHAT, None, audit.delete_seen([200])),
+        ]
+    finally:
+        await conn.close()

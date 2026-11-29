@@ -216,3 +216,30 @@ def register_ingest(
     )
     client.add_event_handler(handler, events.NewMessage())
     return handler
+
+
+def make_edit_handler(
+    allowlist: Mapping[int, Chat], *, queue: asyncio.Queue
+) -> Callable[[Any], Awaitable[None]]:
+    """Skeleton: the real edit handler follows in the GREEN step."""
+
+    async def on_edit(event):
+        return None
+
+    return on_edit
+
+
+def make_delete_handler(
+    allowlist: Mapping[int, Chat], *, queue: asyncio.Queue
+) -> Callable[[Any], Awaitable[None]]:
+    """Skeleton: the real delete handler follows in the GREEN step."""
+
+    async def on_delete(event):
+        return None
+
+    return on_delete
+
+
+def register_edit_delete(client: Any, allowlist: Mapping[int, Chat], *, queue: asyncio.Queue):
+    """Skeleton: the real registration follows in the GREEN step."""
+    return make_edit_handler(allowlist, queue=queue), make_delete_handler(allowlist, queue=queue)
