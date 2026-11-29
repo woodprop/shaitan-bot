@@ -172,6 +172,10 @@ def make_event():
         last_name: str | None = "Lee",
         username: str | None = "ann",
         date: datetime | None = None,
+        out: bool = False,
+        fwd_from: object | None = None,
+        action: object | None = None,
+        bot: bool = False,
     ) -> SimpleNamespace:
         if date is None:
             date = datetime(2026, 11, 23, 10, 0, 0, 123456, tzinfo=UTC)
@@ -180,8 +184,17 @@ def make_event():
             first_name=first_name,
             last_name=last_name,
             username=username,
+            bot=bot,
         )
-        message = SimpleNamespace(id=message_id, date=date, message=text, sender=sender)
+        message = SimpleNamespace(
+            id=message_id,
+            date=date,
+            message=text,
+            sender=sender,
+            out=out,
+            fwd_from=fwd_from,
+            action=action,
+        )
         return SimpleNamespace(chat_id=chat_id, sender_id=sender_id, message=message)
 
     return _make_event
