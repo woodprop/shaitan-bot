@@ -37,7 +37,6 @@ import re
 import sqlite3
 import sys
 from collections.abc import Awaitable, Callable, Sequence
-from typing import TypeVar
 
 import aiosqlite
 from pydantic import ValidationError
@@ -87,8 +86,6 @@ _USERNAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{4,31}", re.ASCII)
 _DIGITS_RE = re.compile(r"[0-9]+", re.ASCII)
 
 _MAX_NICHE_NAME_LEN = 64
-
-T = TypeVar("T")
 
 
 class _CliError(Exception):
@@ -309,7 +306,7 @@ def _load_settings() -> StateSettings:
         raise _CliError(f"invalid configuration value(s): {', '.join(names)}") from None
 
 
-def _with_db(
+def _with_db[T](
     settings: StateSettings, work: Callable[[aiosqlite.Connection], Awaitable[T]]
 ) -> T:
     """Run ``work`` on a fresh connection to the state database, then close it."""
