@@ -264,8 +264,32 @@ async def upsert_heartbeat(
         raise
 
 
+_PURGE_RAW_TEXT = (
+    "UPDATE leads SET raw_text = NULL, snippet = '', raw_text_purged_at = ? "
+    "WHERE raw_text IS NOT NULL AND created_at < ?"
+)
+
+
 async def purge_raw_text(
     conn: aiosqlite.Connection, *, now_iso: str, cutoff_iso: str
 ) -> int:
-    """Skeleton for the RED step: purges nothing."""
-    return 0
+    """Blank the message text of every lead created before ``cutoff_iso`` and return the count.
+
+    One ``BEGIN IMMEDIATE`` transaction runs a single ``UPDATE`` that sets ``raw_text`` to
+    NULL, ``snippet`` to the empty string (the column is NOT NULL, D-55) and
+    ``raw_text_purged_at`` to ``now_iso``. Rows whose ``raw_text`` is already NULL are not
+    matched, so a purged row keeps its first purge stamp. The cutoff is strict: a lead created
+    exactly at ``cutoff_iso`` is kept. No row is deleted and no other column changes (D-39).
+    The caller holds the write lock; the connection must come from :func:`open_writer` so
+    ``secure_delete`` overwrites the freed bytes (D-53).
+    """
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = await conn.execute(_PURGE_RAW_TEXT, (now_iso, cutoff_iso))
+        purged = cur.rowcount
+        await conn.commit()
+        return purged
+    except BaseException:
+        if conn.in_transaction:
+            await conn.rollback()
+        raise

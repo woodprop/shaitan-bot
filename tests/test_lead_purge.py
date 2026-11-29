@@ -39,7 +39,9 @@ async def open_seeded(tmp_path: Path):
     return conn, niche_id
 
 
-async def add_lead(conn, niche_id: int, n: int, created_at: str, **overrides: Any) -> str:
+async def add_lead(
+    conn, niche_id: int, n: int, created_at: str, **overrides: Any
+) -> str:
     """Insert lead number ``n`` through the accept gate with its own sender and message."""
     fields: dict[str, Any] = {
         "lead_id": lead_id(n),
@@ -49,7 +51,9 @@ async def add_lead(conn, niche_id: int, n: int, created_at: str, **overrides: An
         "message_ts": created_at,
     }
     fields.update(overrides)
-    outcome = await store.accept_match(conn, new_lead(niche_id, **fields), cutoff=EARLY_CUTOFF)
+    outcome = await store.accept_match(
+        conn, new_lead(niche_id, **fields), cutoff=EARLY_CUTOFF
+    )
     assert outcome == "lead"
     return fields["lead_id"]
 
@@ -136,11 +140,15 @@ async def test_second_sweep_returns_zero_and_keeps_first_stamp(tmp_path):
     try:
         await add_lead(conn, niche_id, 1, days_ago(40))
         lock = asyncio.Lock()
-        assert await purge.purge_once(conn, _settings(), lock, now=fixed_clock(NOW)) == 1
+        assert (
+            await purge.purge_once(conn, _settings(), lock, now=fixed_clock(NOW)) == 1
+        )
         first_stamp = (await raw_state(conn, 1))[2]
 
         later = NOW + timedelta(hours=6)
-        assert await purge.purge_once(conn, _settings(), lock, now=fixed_clock(later)) == 0
+        assert (
+            await purge.purge_once(conn, _settings(), lock, now=fixed_clock(later)) == 0
+        )
         assert (await raw_state(conn, 1))[2] == first_stamp == stamp(NOW)
     finally:
         await conn.close()
@@ -149,9 +157,12 @@ async def test_second_sweep_returns_zero_and_keeps_first_stamp(tmp_path):
 async def test_sweep_over_empty_table_returns_zero(tmp_path):
     conn, _ = await open_seeded(tmp_path)
     try:
-        assert await purge.purge_once(
-            conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW)
-        ) == 0
+        assert (
+            await purge.purge_once(
+                conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW)
+            )
+            == 0
+        )
         assert not conn.in_transaction
     finally:
         await conn.close()
@@ -181,14 +192,22 @@ async def test_purge_keeps_every_row_and_the_dedup_claims(tmp_path):
     try:
         for n in (1, 2, 3):
             await add_lead(conn, niche_id, n, days_ago(40 + n))
-        claims_before = await fetch_all(conn, "SELECT * FROM seen_senders ORDER BY sender_id")
+        claims_before = await fetch_all(
+            conn, "SELECT * FROM seen_senders ORDER BY sender_id"
+        )
         ids_before = await fetch_all(conn, "SELECT lead_id FROM leads ORDER BY lead_id")
 
-        assert await purge.purge_once(
-            conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW)
-        ) == 3
+        assert (
+            await purge.purge_once(
+                conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW)
+            )
+            == 3
+        )
 
-        assert await fetch_all(conn, "SELECT lead_id FROM leads ORDER BY lead_id") == ids_before
+        assert (
+            await fetch_all(conn, "SELECT lead_id FROM leads ORDER BY lead_id")
+            == ids_before
+        )
         assert (
             await fetch_all(conn, "SELECT * FROM seen_senders ORDER BY sender_id")
             == claims_before
@@ -247,7 +266,9 @@ async def test_purge_once_logs_one_count_and_no_text(tmp_path, caplog):
     try:
         await add_lead(conn, niche_id, 1, days_ago(40))
         with caplog.at_level(logging.DEBUG):
-            await purge.purge_once(conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW))
+            await purge.purge_once(
+                conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW)
+            )
 
         records = [r for r in caplog.records if r.name == "shaitan.lead.purge"]
         assert len(records) == 1
@@ -276,7 +297,9 @@ async def test_run_purge_sweeps_before_each_sleep_and_ends_on_cancel(tmp_path, c
                 conn, settings, asyncio.Lock(), now=fixed_clock(NOW), sleep=fake_sleep
             )
 
-        sweeps = [r for r in caplog.records if r.getMessage().startswith("raw text purged")]
+        sweeps = [
+            r for r in caplog.records if r.getMessage().startswith("raw text purged")
+        ]
         assert len(sweeps) == 3
         assert sweeps[0].getMessage() == "raw text purged rows=1"
         assert sweeps[1].getMessage() == "raw text purged rows=0"
@@ -309,7 +332,11 @@ async def test_run_purge_survives_a_failing_sweep(tmp_path, monkeypatch, caplog)
         await add_lead(conn, niche_id, 1, days_ago(40))
         with caplog.at_level(logging.INFO), pytest.raises(asyncio.CancelledError):
             await purge.run_purge(
-                conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW), sleep=fake_sleep
+                conn,
+                _settings(),
+                asyncio.Lock(),
+                now=fixed_clock(NOW),
+                sleep=fake_sleep,
             )
 
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
@@ -355,4 +382,3 @@ def _settings(**overrides: Any):
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
-
