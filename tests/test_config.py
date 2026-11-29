@@ -226,3 +226,88 @@ def test_clean_env_scrubs_rules_variables_from_the_shell(dirty_rules_env, clean_
         settings.rules_max_regex_len,
         settings.rules_max_text_len,
     ) == (3, 200, 4096)
+
+
+# --- ingest-to-lead knobs (D-41, D-58) -------------------------------------------------
+
+# (environment variable, attribute, default, lowest valid value)
+LEAD_KNOBS = (
+    ("INGEST_MAX_MESSAGE_AGE_S", "ingest_max_message_age_s", 600, 1),
+    ("DEDUP_WINDOW_S", "dedup_window_s", 86_400, 60),
+    ("RAW_TEXT_RETENTION_DAYS", "raw_text_retention_days", 30, 1),
+    ("RAW_TEXT_PURGE_INTERVAL_S", "raw_text_purge_interval_s", 21_600, 60),
+    ("INGEST_QUEUE_WARN_DEPTH", "ingest_queue_warn_depth", 1000, 1),
+)
+
+
+def test_lead_knob_defaults_on_state_settings_and_settings(
+    clean_env, settings_factory
+):
+    state = StateSettings(_env_file=None)
+    full = settings_factory()
+    for _, attribute, default, _ in LEAD_KNOBS:
+        assert getattr(state, attribute) == default
+        assert getattr(full, attribute) == default
+
+
+@pytest.mark.parametrize(("variable", "attribute", "default", "lowest"), LEAD_KNOBS)
+def test_lead_knob_env_override(clean_env, variable, attribute, default, lowest):
+    _credentials(clean_env)
+    clean_env.setenv(variable, "12345")
+    assert getattr(StateSettings(_env_file=None), attribute) == 12345
+    assert getattr(load_settings(env_file=None), attribute) == 12345
+
+
+@pytest.mark.parametrize(("variable", "attribute", "default", "lowest"), LEAD_KNOBS)
+def test_lead_knob_lowest_valid_value_is_accepted(
+    clean_env, variable, attribute, default, lowest
+):
+    _credentials(clean_env)
+    clean_env.setenv(variable, str(lowest))
+    assert getattr(load_settings(env_file=None), attribute) == lowest
+
+
+@pytest.mark.parametrize(("variable", "attribute", "default", "lowest"), LEAD_KNOBS)
+def test_lead_knob_value_below_the_bound_is_refused_by_name(
+    clean_env, variable, attribute, default, lowest
+):
+    _credentials(clean_env)
+    below = str(lowest - 1)
+    clean_env.setenv(variable, below)
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    assert info.value.invalid == [variable]
+    assert variable in str(info.value)
+    assert below not in str(info.value).replace(variable, "")
+
+
+@pytest.mark.parametrize(("variable", "attribute", "default", "lowest"), LEAD_KNOBS)
+@pytest.mark.parametrize("bad", ["-98765", "abc98765", "3.5"])
+def test_lead_knob_invalid_value_is_named_but_not_echoed(
+    clean_env, variable, attribute, default, lowest, bad
+):
+    _credentials(clean_env)
+    clean_env.setenv(variable, bad)
+    with pytest.raises(ConfigError) as info:
+        load_settings(env_file=None)
+    assert info.value.invalid == [variable]
+    assert bad not in str(info.value).replace(variable, "")
+
+
+def test_lead_knob_old_age_variable_name_has_no_effect(clean_env):
+    _credentials(clean_env)
+    clean_env.setenv("MAX_MESSAGE_AGE_S", "5")
+    assert load_settings(env_file=None).ingest_max_message_age_s == 600
+
+
+@pytest.fixture
+def dirty_lead_env(monkeypatch):
+    """Simulate a developer shell that exports lead knobs; request it before ``clean_env``."""
+    for variable, _, _, _ in LEAD_KNOBS:
+        monkeypatch.setenv(variable, "99999")
+
+
+def test_lead_knob_clean_env_scrubs_variables_from_the_shell(dirty_lead_env, clean_env):
+    settings = StateSettings(_env_file=None)
+    for _, attribute, default, _ in LEAD_KNOBS:
+        assert getattr(settings, attribute) == default
