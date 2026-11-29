@@ -84,6 +84,74 @@ MIGRATIONS: tuple[str, ...] = (
         UNIQUE (niche_id, pattern)
     );
     """,
+    # 2 -> 3 (D-35, amended by D-45): lead storage. ``leads`` is created before
+    # ``seen_senders`` because the latter references it. ``seen_senders.lead_id`` is a
+    # deferred foreign key (checked at COMMIT) so the accept gate can claim the dedup window
+    # before it inserts the lead and still commit under foreign_keys=ON. The leads
+    # foreign keys use ON DELETE RESTRICT: removing a chat or niche that leads still
+    # reference is a loud error, never silent data loss. ``match_audit`` columns carry
+    # no foreign keys on purpose, so audit rows survive a chat or niche removal.
+    """
+    CREATE TABLE leads (
+        lead_id             TEXT    PRIMARY KEY,
+        niche_id            INTEGER NOT NULL REFERENCES niches(id) ON DELETE RESTRICT,
+        rule_id             INTEGER NOT NULL,
+        rule_type           TEXT    NOT NULL CHECK (rule_type IN ('keyword','phrase','regex')),
+        chat_id             INTEGER NOT NULL REFERENCES chats(id)  ON DELETE RESTRICT,
+        message_id          INTEGER NOT NULL,
+        sender_id           INTEGER NOT NULL,
+        sender_username     TEXT,
+        sender_display_name TEXT    NOT NULL,
+        chat_title          TEXT    NOT NULL,
+        message_ts          TEXT    NOT NULL,
+        created_at          TEXT    NOT NULL,
+        pattern             TEXT    NOT NULL,
+        snippet             TEXT    NOT NULL,
+        raw_text            TEXT,
+        raw_text_purged_at  TEXT,
+        tg_notified_at      TEXT,
+        tg_notify_attempts  INTEGER NOT NULL DEFAULT 0,
+        sheets_appended_at  TEXT,
+        sheets_attempts     INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (chat_id, message_id, niche_id)
+    );
+    CREATE INDEX idx_leads_outbox_tg     ON leads(created_at) WHERE tg_notified_at     IS NULL;
+    CREATE INDEX idx_leads_outbox_sheets ON leads(created_at) WHERE sheets_appended_at IS NULL;
+    CREATE INDEX idx_leads_raw_purge     ON leads(created_at) WHERE raw_text           IS NOT NULL;
+
+    CREATE TABLE seen_senders (
+        niche_id      INTEGER NOT NULL REFERENCES niches(id) ON DELETE CASCADE,
+        sender_id     INTEGER NOT NULL,
+        first_seen_at TEXT    NOT NULL,
+        lead_id       TEXT    NOT NULL REFERENCES leads(lead_id) DEFERRABLE INITIALLY DEFERRED,
+        PRIMARY KEY (niche_id, sender_id)
+    );
+    CREATE INDEX idx_seen_senders_first_seen ON seen_senders(first_seen_at);
+
+    CREATE TABLE match_audit (
+        id         INTEGER PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN (
+            'hygiene_filtered','dedup_suppressed','vetoed','skipped_regex',
+            'edit_seen','delete_seen'
+        )),
+        chat_id    INTEGER,
+        message_id INTEGER,
+        niche_id   INTEGER,
+        rule_id    INTEGER,
+        rule_type  TEXT CHECK (rule_type IS NULL OR rule_type IN ('keyword','phrase','regex')),
+        sender_id  INTEGER,
+        lead_id    TEXT,
+        details    TEXT
+    );
+    CREATE INDEX idx_match_audit_created ON match_audit(created_at);
+
+    CREATE TABLE chat_heartbeats (
+        chat_id         INTEGER PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+        last_message_at TEXT    NOT NULL,
+        last_message_id INTEGER
+    );
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

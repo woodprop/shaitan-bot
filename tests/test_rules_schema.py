@@ -8,7 +8,14 @@ import aiosqlite
 import pytest
 
 import shaitan.db
-from shaitan.db import DB_FILENAME, MIGRATIONS, add_chat, migrate, open_db
+from shaitan.db import (
+    DB_FILENAME,
+    MIGRATIONS,
+    SCHEMA_VERSION,
+    add_chat,
+    migrate,
+    open_db,
+)
 
 TS = "2026-11-26T00:00:00.000Z"
 RULE_TABLES = ("niches", "chat_niches", "keywords", "stopwords", "regexes")
@@ -104,7 +111,7 @@ async def test_one_row_path_through_every_rule_table(tmp_path):
         assert await _rows(c, "SELECT niche_id, pattern FROM regexes") == [
             (niche, r"\bремонт\b")
         ]
-        assert (await _rows(c, "PRAGMA user_version"))[0][0] == 2
+        assert (await _rows(c, "PRAGMA user_version"))[0][0] == SCHEMA_VERSION
     finally:
         await c.close()
 
@@ -272,11 +279,11 @@ async def test_upgrade_from_version_1_keeps_chats_and_is_idempotent(tmp_path):
 
     c = await open_db(path)
     try:
-        assert (await _rows(c, "PRAGMA user_version"))[0][0] == 2
+        assert (await _rows(c, "PRAGMA user_version"))[0][0] == SCHEMA_VERSION
         assert await _rows(c, "SELECT id, title, username FROM chats") == [(-1001, "Old", "old")]
         tables = {r[0] for r in await _rows(c, "SELECT name FROM sqlite_master WHERE type='table'")}
         assert set(RULE_TABLES) <= tables
-        assert await migrate(c) == 2
+        assert await migrate(c) == SCHEMA_VERSION
         assert await _rows(c, "SELECT id FROM chats") == [(-1001,)]
     finally:
         await c.close()
@@ -287,10 +294,10 @@ async def test_migrate_on_bare_v1_connection_needs_no_outer_transaction(tmp_path
     _build_v1_file(path)
 
     async with aiosqlite.connect(path) as bare:
-        assert await migrate(bare) == 2  # no "cannot start a transaction within a transaction"
+        assert await migrate(bare) == SCHEMA_VERSION  # no "cannot start a transaction within a transaction"
 
     version, names = _raw_state(path)
-    assert version == 2
+    assert version == SCHEMA_VERSION
     assert set(RULE_TABLES) <= names
 
 
@@ -312,7 +319,7 @@ async def test_failing_v2_script_rolls_back_atomically_and_later_run_succeeds(
 
     monkeypatch.undo()
     async with aiosqlite.connect(path) as bare:
-        assert await migrate(bare) == 2
+        assert await migrate(bare) == SCHEMA_VERSION
     version, names = _raw_state(path)
-    assert version == 2
+    assert version == SCHEMA_VERSION
     assert set(RULE_TABLES) <= names

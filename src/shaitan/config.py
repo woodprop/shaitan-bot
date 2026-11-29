@@ -78,6 +78,24 @@ class StateSettings(BaseSettings):
     # composition root, as Engine(..., max_text_len=...).
     rules_max_text_len: int = Field(default=4096, ge=1)
 
+    # Ingest-to-lead pipeline knobs (D-41). The env name is the upper-cased field name;
+    # there is deliberately no alias for the old MAX_MESSAGE_AGE_S name (D-58).
+    #
+    # Messages older than this many seconds are dropped by the hygiene gate (D-56).
+    # Consumer: the NewMessage handler's too_old check.
+    ingest_max_message_age_s: int = Field(default=600, ge=1)
+    # Length of the per-(niche, sender) dedup window in seconds (DEDUP-01). Consumer: the
+    # worker, which turns it into the ``cutoff`` passed to ``accept_match``.
+    dedup_window_s: int = Field(default=86_400, ge=60)
+    # Days a lead keeps its verbatim message text before the purge blanks it (D-39).
+    # Consumer: the raw-text purge loop.
+    raw_text_retention_days: int = Field(default=30, ge=1)
+    # Seconds between purge passes (D-39). Consumer: the raw-text purge loop.
+    raw_text_purge_interval_s: int = Field(default=21_600, ge=60)
+    # Queue depth at which the service logs a backlog warning. Consumer: the ingest queue
+    # monitor in the composition root.
+    ingest_queue_warn_depth: int = Field(default=1000, ge=1)
+
     @property
     def db_path(self) -> Path:
         return self.state_dir / DB_FILENAME
