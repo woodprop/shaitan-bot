@@ -11,15 +11,20 @@ import os
 import signal
 import stat
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from lead_support import fetch_all, make_item, seed_basic
+from telethon import events
 
 import shaitan.main as main_module
 import shaitan.session as session_module
 from shaitan.db import add_chat, open_db
 from shaitan.ingest import emit
+from shaitan.lead.spool import Spool
 from shaitan.main import EXIT_NOT_AUTHORIZED, EXIT_OK, run_service
 from shaitan.session import acquire_lock, session_file
 
@@ -44,7 +49,8 @@ class FakeClient:
     """The Telegram boundary, minus everything the service must never touch.
 
     There is deliberately no ``start`` and no send/join/read-ack method: accessing one
-    raises ``AttributeError`` and fails the test.
+    raises ``AttributeError`` and fails the test. Events are dispatched to the handlers by
+    the exact builder type, because ``MessageEdited`` subclasses ``NewMessage``.
     """
 
     def __init__(
@@ -52,13 +58,18 @@ class FakeClient:
         *,
         authorized: bool = True,
         events: list[Any] | None = None,
+        edit_events: list[Any] | None = None,
+        delete_events: list[Any] | None = None,
         create_on_connect: Path | None = None,
     ) -> None:
         self.calls: list[str] = []
         self.handlers: list[tuple[Any, Any]] = []
         self.mode_after_connect: int | None = None
+        self.on_connect: Any = None
         self._authorized = authorized
         self._events = list(events or [])
+        self._edit_events = list(edit_events or [])
+        self._delete_events = list(delete_events or [])
         self._create_on_connect = create_on_connect
 
     def add_event_handler(self, callback, builder) -> None:
@@ -67,6 +78,8 @@ class FakeClient:
 
     async def connect(self) -> None:
         self.calls.append("connect")
+        if self.on_connect is not None:
+            self.on_connect()
         if self._create_on_connect is not None:
             # Plain open(): default creation mode, honours the process umask, like
             # Telethon's sqlite session file.
@@ -82,8 +95,17 @@ class FakeClient:
 
     async def run_until_disconnected(self) -> None:
         self.calls.append("run_until_disconnected")
-        for callback, _builder in self.handlers:
-            for event in self._events:
+        for callback, builder in self.handlers:
+            kind = type(builder)
+            if kind is events.NewMessage:
+                batch = self._events
+            elif kind is events.MessageEdited:
+                batch = self._edit_events
+            elif kind is events.MessageDeleted:
+                batch = self._delete_events
+            else:
+                continue
+            for event in batch:
                 await callback(event)
 
     async def disconnect(self) -> None:
@@ -109,11 +131,36 @@ class WaitingClient(FakeClient):
         self._stop.set()
 
 
+class LingeringClient(FakeClient):
+    """Yields to the loop for a moment so tasks started by the service get to run."""
+
+    async def run_until_disconnected(self) -> None:
+        self.calls.append("run_until_disconnected")
+        await asyncio.sleep(0.05)
+
+
 async def _seed_allowlist(settings, *chat_ids: int) -> None:
     conn = await open_db(settings.db_path)
     try:
         for chat_id in chat_ids:
             await add_chat(conn, chat_id, f"Chat {chat_id}", None)
+    finally:
+        await conn.close()
+
+
+async def _seed_rules(settings, chat_id: int = ALLOWED_CHAT) -> None:
+    """Seed the allowlisted chat, the ``repair`` niche, its keyword and the mapping."""
+    conn = await open_db(settings.db_path)
+    try:
+        await seed_basic(conn, chat_id)
+    finally:
+        await conn.close()
+
+
+async def _query(settings, sql: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    conn = await open_db(settings.db_path)
+    try:
+        return await fetch_all(conn, sql, params)
     finally:
         await conn.close()
 
@@ -125,14 +172,95 @@ def _factory(client):
     return factory
 
 
-async def test_authorized_run_streams_allowlisted_events_in_order(
+def _event(make_event, chat_id: int, message_id: int, text: str, **kwargs: Any):
+    """A fresh event: dated now, so the age filter lets it through."""
+    kwargs.setdefault("date", datetime.now(UTC))
+    return make_event(chat_id, message_id, text, **kwargs)
+
+
+def _edit_event(chat_id: int, message_id: int, text: str):
+    message = SimpleNamespace(id=message_id, message=text)
+    return SimpleNamespace(chat_id=chat_id, sender_id=111, message=message)
+
+
+def _delete_event(chat_id: int, deleted_ids: list[int]):
+    return SimpleNamespace(chat_id=chat_id, deleted_ids=deleted_ids)
+
+
+def _capture_writer(monkeypatch) -> list[Any]:
+    """Record every writer connection ``run_service`` opens, for closed-ness checks."""
+    captured: list[Any] = []
+    real = main_module.open_writer
+
+    async def wrapper(path):
+        conn = await real(path)
+        captured.append(conn)
+        return conn
+
+    monkeypatch.setattr(main_module, "open_writer", wrapper)
+    return captured
+
+
+async def _assert_closed(conn) -> None:
+    with pytest.raises(ValueError):
+        await conn.execute("SELECT 1")
+
+
+def _leftover_tasks(before: set[asyncio.Task]) -> list[asyncio.Task]:
+    current = asyncio.current_task()
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if task not in before and task is not current and not task.done()
+    ]
+
+
+async def test_authorized_run_commits_leads_and_a_heartbeat_with_quiet_stdout(
     settings_factory, make_event, capsys
 ):
     settings = settings_factory()
-    await _seed_allowlist(settings, ALLOWED_CHAT)
-    events = [make_event(ALLOWED_CHAT, i, f"message {i}") for i in range(1, 6)]
-    events.insert(3, make_event(FOREIGN_CHAT, 99, "foreign"))
-    client = FakeClient(events=events)
+    await _seed_rules(settings)
+    events_ = [
+        _event(make_event, ALLOWED_CHAT, 1, "Нужен ремонт квартиры", sender_id=111),
+        _event(make_event, ALLOWED_CHAT, 2, "Срочно ремонт офиса", sender_id=222),
+        _event(make_event, ALLOWED_CHAT, 3, "просто привет", sender_id=333),
+        _event(make_event, FOREIGN_CHAT, 99, "ремонт у соседей", sender_id=444),
+    ]
+    client = FakeClient(events=events_)
+
+    code = await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    assert code == EXIT_OK
+    leads = await _query(
+        settings,
+        "SELECT message_id, tg_notified_at, sheets_appended_at FROM leads ORDER BY message_id",
+    )
+    assert leads == [(1, None, None), (2, None, None)]
+    heartbeats = await _query(settings, "SELECT chat_id FROM chat_heartbeats")
+    assert heartbeats == [(ALLOWED_CHAT,)]
+    assert capsys.readouterr().out == ""
+    assert client.calls == [
+        "connect",
+        "is_user_authorized",
+        "add_event_handler",
+        "add_event_handler",
+        "add_event_handler",
+        "run_until_disconnected",
+        "disconnect",
+    ]
+
+
+async def test_debug_level_prints_accepted_messages_in_order(
+    settings_factory, make_event, capsys
+):
+    settings = settings_factory(log_level="DEBUG")
+    await _seed_rules(settings)
+    events_ = [_event(make_event, ALLOWED_CHAT, i, f"message {i}") for i in range(1, 6)]
+    events_.insert(3, _event(make_event, FOREIGN_CHAT, 99, "foreign"))
+    events_.insert(1, _event(make_event, ALLOWED_CHAT, 50, "own words", out=True))
+    client = FakeClient(events=events_)
 
     code = await run_service(
         settings, client_factory=_factory(client), install_signal_handlers=False
@@ -143,13 +271,182 @@ async def test_authorized_run_streams_allowlisted_events_in_order(
     records = [json.loads(line) for line in lines]
     assert [r["message_id"] for r in records] == [1, 2, 3, 4, 5]
     assert all(r["chat_id"] == ALLOWED_CHAT for r in records)
-    assert client.calls == [
-        "connect",
-        "is_user_authorized",
-        "add_event_handler",
-        "run_until_disconnected",
-        "disconnect",
+    assert list(records[0]) == [
+        "ts",
+        "chat_id",
+        "chat_title",
+        "message_id",
+        "sender_id",
+        "sender_username",
+        "sender_display_name",
+        "text",
     ]
+
+
+async def test_cyrillic_text_round_trips_under_debug(settings_factory, make_event, capsys):
+    settings = settings_factory(log_level="DEBUG")
+    await _seed_rules(settings)
+    text = "Нужен сайт для бизнеса, кто делает?"
+    client = FakeClient(events=[_event(make_event, ALLOWED_CHAT, 1, text)])
+
+    await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    out = capsys.readouterr().out
+    assert text in out  # ensure_ascii=False: raw Cyrillic, not \u escapes
+    assert json.loads(out.splitlines()[0])["text"] == text
+
+
+async def test_hygiene_rejects_leave_audit_rows_and_edit_delete_are_audited(
+    settings_factory, make_event
+):
+    settings = settings_factory()
+    await _seed_rules(settings)
+    events_ = [
+        _event(make_event, ALLOWED_CHAT, 10, "ремонт сам", out=True),
+        _event(make_event, ALLOWED_CHAT, 11, "ремонт бот", bot=True),
+        _event(make_event, ALLOWED_CHAT, 12, "ремонт пересылка", fwd_from=object()),
+        _event(make_event, ALLOWED_CHAT, 13, ""),
+        _event(
+            make_event,
+            ALLOWED_CHAT,
+            14,
+            "ремонт давно",
+            date=datetime.now(UTC) - timedelta(hours=1),
+        ),
+    ]
+    client = FakeClient(
+        events=events_,
+        edit_events=[_edit_event(ALLOWED_CHAT, 20, "ремонт правка")],
+        delete_events=[_delete_event(ALLOWED_CHAT, [21, 22])],
+    )
+
+    code = await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    assert code == EXIT_OK
+    assert await _query(settings, "SELECT count(*) FROM leads") == [(0,)]
+    rows = await _query(
+        settings,
+        "SELECT event_type, count(*) FROM match_audit GROUP BY event_type ORDER BY event_type",
+    )
+    assert rows == [("delete_seen", 1), ("edit_seen", 1), ("hygiene_filtered", 5)]
+
+
+async def test_worker_and_purge_tasks_exist_before_the_client_connects(settings_factory):
+    settings = settings_factory()
+    names: list[str] = []
+    client = FakeClient()
+
+    def probe() -> None:
+        names.extend(task.get_coro().__name__ for task in asyncio.all_tasks())
+
+    client.on_connect = probe
+
+    code = await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    assert code == EXIT_OK
+    assert "run_worker" in names
+    assert "run_purge" in names
+
+
+async def test_dead_worker_disconnects_the_client_and_exits_5(settings_factory, monkeypatch):
+    settings = settings_factory()
+    writers = _capture_writer(monkeypatch)
+
+    async def failing_worker(*args, **kwargs):
+        raise RuntimeError("worker boom")
+
+    monkeypatch.setattr(main_module, "run_worker", failing_worker)
+    client = WaitingClient()
+
+    code = await asyncio.wait_for(
+        run_service(
+            settings, client_factory=_factory(client), install_signal_handlers=False
+        ),
+        timeout=20,
+    )
+
+    assert code == main_module.EXIT_WORKER_FAILED == 5
+    assert "disconnect" in client.calls
+    await _assert_closed(writers[0])
+    conn = await open_db(settings.db_path)  # the database file is free again
+    await conn.close()
+
+
+async def test_unauthorized_session_still_returns_4_with_a_healthy_worker(
+    settings_factory, monkeypatch
+):
+    settings = settings_factory()
+    writers = _capture_writer(monkeypatch)
+    client = FakeClient(authorized=False)
+    before = set(asyncio.all_tasks())
+
+    code = await run_service(
+        settings, client_factory=_factory(client), install_signal_handlers=False
+    )
+
+    assert code == EXIT_NOT_AUTHORIZED
+    assert _leftover_tasks(before) == []
+    await _assert_closed(writers[0])
+
+
+async def test_recovered_spool_item_becomes_one_lead_and_the_spool_ends_empty(
+    settings_factory,
+):
+    settings = settings_factory()
+    await _seed_rules(settings)
+    spool = Spool(settings.spool_path)
+    spool.recover()
+    spool.append(
+        make_item(
+            chat_id=ALLOWED_CHAT,
+            message_id=5,
+            message_ts=datetime.now(UTC) - timedelta(seconds=5),
+        )
+    )
+    spool.close()
+    assert settings.spool_path.stat().st_size > 0
+
+    code = await run_service(
+        settings, client_factory=_factory(FakeClient()), install_signal_handlers=False
+    )
+
+    assert code == EXIT_OK
+    assert await _query(settings, "SELECT message_id FROM leads") == [(5,)]
+    assert settings.spool_path.stat().st_size == 0
+
+
+async def test_recovered_spool_item_older_than_the_limit_creates_no_lead(settings_factory):
+    settings = settings_factory()
+    await _seed_rules(settings)
+    spool = Spool(settings.spool_path)
+    spool.recover()
+    spool.append(
+        make_item(
+            chat_id=ALLOWED_CHAT,
+            message_id=6,
+            message_ts=datetime.now(UTC) - timedelta(hours=2),
+        )
+    )
+    spool.close()
+
+    code = await run_service(
+        settings, client_factory=_factory(FakeClient()), install_signal_handlers=False
+    )
+
+    assert code == EXIT_OK
+    assert await _query(settings, "SELECT count(*) FROM leads") == [(0,)]
+    (row,) = await _query(
+        settings, "SELECT message_id, details FROM match_audit WHERE event_type='hygiene_filtered'"
+    )
+    assert row[0] == 6
+    assert json.loads(row[1])["reason"] == "too_old"
+    assert settings.spool_path.stat().st_size == 0
 
 
 async def test_unauthorized_exits_4_without_handler(settings_factory, caplog, capsys):
@@ -225,7 +522,7 @@ async def test_empty_allowlist_warns_but_runs(
     settings_factory, caplog, capsys, make_event
 ):
     settings = settings_factory()
-    client = FakeClient(events=[make_event(ALLOWED_CHAT, 1, "nobody listens")])
+    client = FakeClient(events=[_event(make_event, ALLOWED_CHAT, 1, "nobody listens")])
     caplog.set_level(logging.INFO, logger="shaitan")
 
     code = await run_service(
@@ -246,8 +543,8 @@ async def test_ready_log_carries_count_not_text(
     settings_factory, caplog, make_event, capsys
 ):
     settings = settings_factory()
-    await _seed_allowlist(settings, ALLOWED_CHAT)
-    client = FakeClient(events=[make_event(ALLOWED_CHAT, 1, "secret lead text")])
+    await _seed_rules(settings)
+    client = FakeClient(events=[_event(make_event, ALLOWED_CHAT, 1, "secret ремонт text")])
     caplog.set_level(logging.INFO, logger="shaitan")
 
     await run_service(
@@ -255,39 +552,156 @@ async def test_ready_log_carries_count_not_text(
     )
 
     assert "service ready chats=1" in caplog.text
-    assert "secret lead text" not in caplog.text
+    assert "secret ремонт text" not in caplog.text
     capsys.readouterr()
 
 
-async def test_client_disconnected_when_run_raises(settings_factory):
+async def test_client_disconnected_and_pipeline_stopped_when_run_raises(
+    settings_factory, monkeypatch
+):
     settings = settings_factory()
+    writers = _capture_writer(monkeypatch)
+    state: dict[str, Any] = {}
+    real_worker = main_module.run_worker
 
-    class Boom(FakeClient):
+    async def tracking_worker(*args, **kwargs):
+        await real_worker(*args, **kwargs)
+        state["worker_returned"] = True
+
+    monkeypatch.setattr(main_module, "run_worker", tracking_worker)
+
+    class Boom(LingeringClient):
         async def run_until_disconnected(self) -> None:
-            self.calls.append("run_until_disconnected")
+            await super().run_until_disconnected()
             raise RuntimeError("boom")
 
     client = Boom()
+    before = set(asyncio.all_tasks())
     with pytest.raises(RuntimeError, match="boom"):
         await run_service(
             settings, client_factory=_factory(client), install_signal_handlers=False
         )
     assert client.calls[-1] == "disconnect"
+    assert state == {"worker_returned": True}
+    assert _leftover_tasks(before) == []
+    await _assert_closed(writers[0])
 
 
-async def test_cyrillic_text_round_trips(settings_factory, make_event, capsys):
+def _loader_fails(monkeypatch) -> None:
+    def broken(*args, **kwargs):
+        raise RuntimeError("loader boom")
+
+    monkeypatch.setattr(main_module, "make_sqlite_loader", broken)
+
+
+def _recover_fails(monkeypatch) -> None:
+    def broken(self):
+        raise OSError("recover boom")
+
+    monkeypatch.setattr(Spool, "recover", broken)
+
+
+def _factory_fails(monkeypatch) -> None:
+    pass  # the failing factory is passed to run_service directly
+
+
+@pytest.mark.parametrize(
+    ("break_it", "expected"),
+    [
+        (_loader_fails, RuntimeError),
+        (_recover_fails, OSError),
+        (_factory_fails, RuntimeError),
+    ],
+    ids=["loader", "spool_recover", "client_factory"],
+)
+async def test_startup_failure_raises_the_original_error_and_cleans_up(
+    settings_factory, monkeypatch, break_it, expected
+):
     settings = settings_factory()
-    await _seed_allowlist(settings, ALLOWED_CHAT)
-    text = "Нужен сайт для бизнеса, кто делает?"
-    client = FakeClient(events=[make_event(ALLOWED_CHAT, 1, text)])
+    writers = _capture_writer(monkeypatch)
+    state: dict[str, Any] = {}
+    real_worker = main_module.run_worker
 
-    await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+    async def tracking_worker(*args, **kwargs):
+        await real_worker(*args, **kwargs)
+        state["worker_returned"] = True
+
+    monkeypatch.setattr(main_module, "run_worker", tracking_worker)
+    break_it(monkeypatch)
+
+    def exploding_factory(received):
+        raise RuntimeError("factory boom")
+
+    factory = exploding_factory if break_it is _factory_fails else _factory(FakeClient())
+    before = set(asyncio.all_tasks())
+
+    with pytest.raises(expected) as excinfo:
+        await run_service(settings, client_factory=factory, install_signal_handlers=False)
+
+    assert type(excinfo.value) is expected
+    assert not isinstance(excinfo.value, NameError | UnboundLocalError)
+    await _assert_closed(writers[0])
+    assert _leftover_tasks(before) == []
+    if break_it is _factory_fails:
+        # The worker existed, so it was stopped through the sentinel and returned normally.
+        assert state == {"worker_returned": True}
+    else:
+        assert state == {}
+
+
+async def test_drain_step_failure_never_masks_the_original_error(
+    settings_factory, monkeypatch, caplog
+):
+    settings = settings_factory()
+    writers = _capture_writer(monkeypatch)
+    caplog.set_level(logging.INFO, logger="shaitan")
+
+    def broken_close(self):
+        raise OSError("secret-spool-detail")
+
+    monkeypatch.setattr(Spool, "close", broken_close)
+
+    class Boom(FakeClient):
+        async def run_until_disconnected(self) -> None:
+            self.calls.append("run_until_disconnected")
+            raise RuntimeError("original")
+
+    with pytest.raises(RuntimeError, match="original"):
+        await run_service(
+            settings, client_factory=_factory(Boom()), install_signal_handlers=False
+        )
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    assert "spool" in message
+    assert "OSError" in message
+    assert "secret-spool-detail" not in caplog.text
+    await _assert_closed(writers[0])
+
+
+async def test_purge_task_is_cancelled_during_shutdown(settings_factory, monkeypatch):
+    settings = settings_factory()
+    state: dict[str, bool] = {}
+
+    async def watching_purge(conn, received, lock):
+        state["started"] = True
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+
+    monkeypatch.setattr(main_module, "run_purge", watching_purge)
+    before = set(asyncio.all_tasks())
+
+    code = await run_service(
+        settings, client_factory=_factory(LingeringClient()), install_signal_handlers=False
     )
 
-    out = capsys.readouterr().out
-    assert text in out  # ensure_ascii=False: raw Cyrillic, not \u escapes
-    assert json.loads(out.splitlines()[0])["text"] == text
+    assert code == EXIT_OK
+    assert state == {"started": True, "cancelled": True}
+    assert _leftover_tasks(before) == []
 
 
 def test_main_reconfigures_stdout_to_utf8(

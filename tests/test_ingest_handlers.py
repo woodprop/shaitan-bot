@@ -369,17 +369,15 @@ async def test_none_text_never_raises_and_yields_hygiene_item(make_event):
 # --- construction ----------------------------------------------------------------------
 
 
-def test_queue_without_max_age_raises_at_construction():
-    with pytest.raises(ValueError, match="max_age_s"):
+def test_queue_and_max_age_are_required_keywords():
+    with pytest.raises(TypeError):
+        make_handler(_allowlist(), max_age_s=MAX_AGE_S)
+    with pytest.raises(TypeError):
         make_handler(_allowlist(), queue=asyncio.Queue())
-
-
-async def test_queue_less_handler_keeps_phase_1_behavior(make_event):
-    out = io.StringIO()
-    handler = make_handler(_allowlist(), out=out)
-    await handler(make_event(CHAT, 1, SECRET))
-    await handler(make_event(CHAT, 2, SECRET, out=True))
-    assert len(out.getvalue().splitlines()) == 2
+    with pytest.raises(TypeError):
+        register_ingest(_RecordingClient(), _allowlist(), max_age_s=MAX_AGE_S)
+    with pytest.raises(TypeError):
+        register_ingest(_RecordingClient(), _allowlist(), queue=asyncio.Queue())
 
 
 def test_handler_is_a_coroutine_function():
