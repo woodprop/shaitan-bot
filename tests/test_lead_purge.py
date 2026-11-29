@@ -373,6 +373,101 @@ async def test_run_purge_task_cancels_cleanly_while_sleeping(tmp_path):
         await conn.close()
 
 
+OLD_MARKER = "зубрилка"
+YOUNG_MARKER = "лошадка"
+
+
+async def checkpoint(conn) -> None:
+    await conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def disk_bytes(db_path: Path) -> bytes:
+    """The database file plus its write-ahead log when one exists."""
+    data = db_path.read_bytes()
+    wal = db_path.with_name(db_path.name + "-wal")
+    if wal.exists():
+        data += wal.read_bytes()
+    return data
+
+
+async def test_secure_delete_is_on_for_the_writer_connection(tmp_path):
+    conn, _ = await open_seeded(tmp_path)
+    try:
+        assert (await fetch_all(conn, "PRAGMA secure_delete"))[0][0] == 1
+    finally:
+        await conn.close()
+
+
+async def test_residue_purged_text_is_absent_from_database_and_wal(tmp_path):
+    db_path = tmp_path / DB_FILENAME
+    conn, niche_id = await open_seeded(tmp_path)
+    old_marker = OLD_MARKER.encode("utf-8")
+    young_marker = YOUNG_MARKER.encode("utf-8")
+    try:
+        assert (await fetch_all(conn, "PRAGMA secure_delete"))[0][0] == 1
+        await add_lead(
+            conn,
+            niche_id,
+            1,
+            days_ago(40),
+            raw_text=f"Нужен ремонт {OLD_MARKER} квартиры!",
+            snippet=f"нужен ремонт {OLD_MARKER} квартиры",
+        )
+        await add_lead(
+            conn,
+            niche_id,
+            2,
+            days_ago(2),
+            raw_text=f"Нужен ремонт {YOUNG_MARKER} квартиры!",
+            snippet=f"нужен ремонт {YOUNG_MARKER} квартиры",
+        )
+        busy = (await fetch_all(conn, "PRAGMA wal_checkpoint(TRUNCATE)"))[0][0]
+        assert busy == 0
+        # Control: the scan can see text before the purge, in the raw text and the snippet.
+        before = disk_bytes(db_path)
+        assert before.count(old_marker) >= 2
+        assert young_marker in before
+
+        assert (
+            await purge.purge_once(
+                conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW)
+            )
+            == 1
+        )
+        await checkpoint(conn)
+    finally:
+        await conn.close()
+
+    after = disk_bytes(db_path)
+    assert old_marker not in after
+    assert young_marker in after
+
+
+async def test_residue_purged_row_keeps_every_metadata_column(tmp_path):
+    conn, niche_id = await open_seeded(tmp_path)
+    try:
+        await add_lead(conn, niche_id, 1, days_ago(40))
+        before = (
+            await fetch_all(
+                conn,
+                "SELECT lead_id, niche_id, rule_id, sender_id, chat_id, message_id, created_at, "
+                "message_ts FROM leads",
+            )
+        )[0]
+
+        await purge.purge_once(conn, _settings(), asyncio.Lock(), now=fixed_clock(NOW))
+
+        rows = await fetch_all(
+            conn,
+            "SELECT lead_id, niche_id, rule_id, sender_id, chat_id, message_id, created_at, "
+            "message_ts, raw_text, snippet, raw_text_purged_at FROM leads",
+        )
+        assert rows[0][:8] == before
+        assert rows[0][8:] == (None, "", stamp(NOW))
+    finally:
+        await conn.close()
+
+
 def _settings(**overrides: Any):
     from types import SimpleNamespace
 
