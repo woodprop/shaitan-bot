@@ -9,6 +9,10 @@ the chat heartbeat, all under the one shared write lock (D-53).
 touch ``leads`` or the rule engine (INGEST-04). Broken regexes are audited once per ruleset
 load (D-51). :func:`watch_worker` gives the composition root a done-callback for a dead task.
 
+Crash spool (D-54): the worker releases the slot of every spooled item once it is processed
+or has failed, and age-checks items rebuilt from the spool again before anything else
+(INGEST-06). Live items are never age-checked here, so queue lag cannot discard a lead.
+
 Failure policy: a failure in one gate run, one audit row or the heartbeat is logged with ids
 only and never blocks, delays or rolls back a lead (D-40, D-47). An exception while handling
 one item is logged with ids only and the loop carries on. Logs never carry message text,
@@ -27,7 +31,8 @@ from typing import Any
 
 import aiosqlite
 
-from shaitan.lead import audit, clock
+from shaitan.lead import audit, clock, hygiene
+from shaitan.lead.hygiene import Reason
 from shaitan.lead.ids import new_lead_id
 from shaitan.lead.items import WORKER_STOP, AuditOnly, IngestedMessage
 from shaitan.lead.store import (
@@ -81,11 +86,17 @@ async def run_worker(
     now: Callable[[], datetime] | None = None,
     spool: Any = None,
 ) -> None:
-    """Consume ``queue`` until :data:`WORKER_STOP` is received."""
+    """Consume ``queue`` until :data:`WORKER_STOP` is received.
+
+    With a ``spool``, the slot of every spooled :class:`IngestedMessage` is released once the
+    item has been processed or has failed (D-49, D-54). A cancellation or the stop sentinel
+    releases nothing: an item that was not handled must stay on disk for the next start.
+    """
     clock_now = now if now is not None else clock.now_utc
     state = WorkerState()
     while True:
         item = await queue.get()
+        handled = False
         try:
             _check_depth(queue, settings, state)
             if item is WORKER_STOP:
@@ -96,14 +107,32 @@ async def run_worker(
                 await process_audit(conn, item, lock, clock_now)
             else:
                 logger.warning("unknown queue item type=%s", type(item).__name__)
+            handled = True
         except Exception:
+            handled = True
             chat_id = getattr(item, "chat_id", None)
             message_id = getattr(item, "message_id", None)
             logger.exception(
                 "worker failed to process item chat_id=%s message_id=%s", chat_id, message_id
             )
         finally:
+            if handled and spool is not None and isinstance(item, IngestedMessage) and item.spooled:
+                _release_slot(spool, item)
             queue.task_done()
+
+
+def _release_slot(spool: Any, item: IngestedMessage) -> None:
+    """Tell the spool one spooled item is finished; a failure is logged with ids only."""
+    try:
+        spool.done()
+    except Exception as exc:  # noqa: BLE001 - a spool fault must never stop the worker
+        # Type name only: the exception value of a file fault is not worth the leak risk.
+        logger.error(
+            "spool release failed chat_id=%s message_id=%s exc_type=%s",
+            item.chat_id,
+            item.message_id,
+            type(exc).__name__,
+        )
 
 
 def _check_depth(queue: asyncio.Queue, settings: Any, state: WorkerState) -> None:
@@ -190,6 +219,11 @@ async def process_message(
     """
     started = now()
     created_at = clock.format_ts(started)
+    if item.recovered and hygiene.is_too_old(
+        item.message_ts, started, settings.ingest_max_message_age_s
+    ):
+        await _skip_stale_recovered(conn, item, lock, started)
+        return
     try:
         cutoff = clock.format_ts(started - timedelta(seconds=settings.dedup_window_s))
         niche_ids = engine.niches_for_chat(item.chat_id)
@@ -205,6 +239,32 @@ async def process_message(
             "message processing failed chat_id=%s message_id=%s", item.chat_id, item.message_id
         )
     await _heartbeat(conn, item, lock, created_at)
+
+
+async def _skip_stale_recovered(
+    conn: aiosqlite.Connection, item: IngestedMessage, lock: asyncio.Lock, started: datetime
+) -> None:
+    """Audit a recovered message that outlived the age limit while the service was down.
+
+    Only items rebuilt from the crash spool get this second look (INGEST-06, D-56): live items
+    were age-filtered by the handler and queue lag must never discard an acknowledged lead.
+    The skip creates no lead and no heartbeat (a hygiene reject never bumps it, D-33).
+    """
+    age_s = hygiene.age_seconds(item.message_ts, started)
+    skipped = AuditOnly(
+        "hygiene_filtered",
+        item.chat_id,
+        item.message_id,
+        item.sender_id,
+        audit.hygiene_filtered(Reason.too_old, age_s),
+    )
+    await process_audit(conn, skipped, lock, lambda: started)
+    logger.info(
+        "recovered message skipped reason=too_old chat_id=%s message_id=%s age_s=%d",
+        item.chat_id,
+        item.message_id,
+        age_s,
+    )
 
 
 async def _run_gates(
