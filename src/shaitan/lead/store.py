@@ -1,17 +1,45 @@
-"""Lead storage: the atomic accept gate (D-37, D-45, D-46, D-47, D-60).
+"""Lead storage: the atomic accept gate and its small write transactions.
 
 One call to :func:`accept_match` turns one rule match into at most one durable ``leads`` row
-and one dedup claim in ``seen_senders``, in a single ``BEGIN IMMEDIATE`` transaction.
+and one dedup claim in ``seen_senders``, in a single ``BEGIN IMMEDIATE`` transaction
+(D-37, D-45, D-46, D-47, D-60). :func:`insert_audit` and :func:`upsert_heartbeat` are the two
+other write transactions; each runs in its own ``BEGIN IMMEDIATE`` so a rolled-back gate can
+never take a heartbeat or an audit row with it (D-40, D-47). :func:`open_writer` opens the
+hardened connection that owns all of them (D-53).
+
+Every statement is parameterized. Every write function requires the caller to hold the write
+lock for the shared connection.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import aiosqlite
 
+from shaitan.db import open_db
+
 GateOutcome = Literal["lead", "dedup", "replay"]
+
+
+async def open_writer(path: str | Path) -> aiosqlite.Connection:
+    """Open the migrated application database as the lead writer connection (D-53).
+
+    :func:`shaitan.db.open_db` supplies the schema, WAL, ``busy_timeout`` and foreign keys.
+    This adds ``secure_delete`` so purged lead text is overwritten on disk, and an explicit
+    ``synchronous=FULL`` so a committed lead survives power loss. If either pragma fails the
+    connection is closed and the error re-raised.
+    """
+    conn = await open_db(Path(path))
+    try:
+        await conn.execute("PRAGMA secure_delete=ON")
+        await conn.execute("PRAGMA synchronous=FULL")
+    except BaseException:
+        await conn.close()
+        raise
+    return conn
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +142,122 @@ async def accept_match(
             return "replay"
         await conn.commit()
         return "lead"
+    except BaseException:
+        if conn.in_transaction:
+            await conn.rollback()
+        raise
+
+
+async def find_dedup_lead_id(
+    conn: aiosqlite.Connection, niche_id: int, sender_id: int
+) -> str | None:
+    """Return the lead id that currently claims the ``(niche_id, sender_id)`` window, if any.
+
+    Read-only. Used after a ``"dedup"`` outcome to point the audit row at the lead that
+    caused the suppression. The caller holds the write lock so no writer interleaves.
+    """
+    async with conn.execute(
+        "SELECT lead_id FROM seen_senders WHERE niche_id = ? AND sender_id = ?",
+        (niche_id, sender_id),
+    ) as cur:
+        row = await cur.fetchone()
+    return None if row is None else str(row[0])
+
+
+async def find_lead_id_by_message(
+    conn: aiosqlite.Connection, chat_id: int, message_id: int, niche_id: int
+) -> str | None:
+    """Return the lead id stored for ``(chat_id, message_id, niche_id)``, if any.
+
+    Read-only. Used after a ``"replay"`` outcome to point the audit row at the existing
+    lead. The caller holds the write lock so no writer interleaves.
+    """
+    async with conn.execute(
+        "SELECT lead_id FROM leads WHERE chat_id = ? AND message_id = ? AND niche_id = ?",
+        (chat_id, message_id, niche_id),
+    ) as cur:
+        row = await cur.fetchone()
+    return None if row is None else str(row[0])
+
+
+_INSERT_AUDIT = (
+    "INSERT INTO match_audit (created_at, event_type, chat_id, message_id, niche_id, "
+    "rule_id, rule_type, sender_id, lead_id, details) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+async def insert_audit(
+    conn: aiosqlite.Connection,
+    *,
+    created_at: str,
+    event_type: str,
+    chat_id: int | None,
+    message_id: int | None,
+    niche_id: int | None,
+    rule_id: int | None,
+    rule_type: str | None,
+    sender_id: int | None,
+    lead_id: str | None,
+    details: str | None,
+) -> None:
+    """Write one ``match_audit`` row in its own ``BEGIN IMMEDIATE`` transaction.
+
+    ``details`` must come from a :mod:`shaitan.lead.audit` builder so no call site spells a
+    JSON shape or passes message text. The caller holds the write lock. A CHECK violation
+    (unknown ``event_type`` or ``rule_type``) rolls back and raises ``sqlite3.IntegrityError``.
+    """
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        await conn.execute(
+            _INSERT_AUDIT,
+            (
+                created_at,
+                event_type,
+                chat_id,
+                message_id,
+                niche_id,
+                rule_id,
+                rule_type,
+                sender_id,
+                lead_id,
+                details,
+            ),
+        )
+        await conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            await conn.rollback()
+        raise
+
+
+_UPSERT_HEARTBEAT = (
+    "INSERT INTO chat_heartbeats (chat_id, last_message_at, last_message_id) "
+    "VALUES (?, ?, ?) "
+    "ON CONFLICT(chat_id) DO UPDATE SET "
+    "last_message_at = excluded.last_message_at, "
+    "last_message_id = excluded.last_message_id"
+)
+
+
+async def upsert_heartbeat(
+    conn: aiosqlite.Connection,
+    chat_id: int,
+    last_message_at: str,
+    last_message_id: int | None,
+) -> None:
+    """Record the latest message seen in ``chat_id`` in its own ``BEGIN IMMEDIATE`` transaction.
+
+    Inserts the row or replaces ``last_message_at`` and ``last_message_id``. Separate from
+    the accept gate so a replay rollback never undoes it (D-47). The caller holds the write
+    lock. A chat missing from ``chats`` raises ``sqlite3.IntegrityError`` after rollback.
+    """
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        await conn.execute(
+            _UPSERT_HEARTBEAT, (chat_id, last_message_at, last_message_id)
+        )
+        await conn.commit()
     except BaseException:
         if conn.in_transaction:
             await conn.rollback()

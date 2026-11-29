@@ -102,17 +102,23 @@ async def test_second_message_inside_window_is_dedup_and_points_at_first_lead(tm
         await conn.close()
 
 
-async def test_replay_returns_replay_and_leaves_one_lead_and_unchanged_claim(tmp_path):
+async def test_same_message_inside_window_collides_on_the_claim_and_changes_nothing(
+    tmp_path,
+):
+    # D-37 claims the window before it inserts the lead, so a redelivery of the same message
+    # from the same sender inside the window is a claim collision ("dedup"), never a second
+    # lead. Both lookups then point at the one existing lead.
     conn, niche_id = await open_seeded(tmp_path)
     try:
         await store.accept_match(conn, make_lead(niche_id), cutoff=CUTOFF)
         claims_before = await fetch_all(conn, "SELECT * FROM seen_senders")
 
         again = make_lead(niche_id, lead_id=SECOND_ID)
-        assert await store.accept_match(conn, again, cutoff=CUTOFF) == "replay"
+        assert await store.accept_match(conn, again, cutoff=CUTOFF) == "dedup"
 
         assert await fetch_all(conn, "SELECT lead_id FROM leads") == [(LEAD_ID,)]
         assert await fetch_all(conn, "SELECT * FROM seen_senders") == claims_before
+        assert await store.find_dedup_lead_id(conn, niche_id, 111) == LEAD_ID
         assert await store.find_lead_id_by_message(conn, CHAT, 1, niche_id) == LEAD_ID
         assert await store.find_lead_id_by_message(conn, CHAT, 99, niche_id) is None
         assert conn.in_transaction is False
@@ -135,6 +141,8 @@ async def test_replay_after_the_first_claim_expired_restores_the_pruned_claim(tm
         assert await fetch_all(conn, "SELECT lead_id FROM leads") == [(LEAD_ID,)]
         # The prune ran inside the transaction that the replay rolled back.
         assert await fetch_all(conn, "SELECT * FROM seen_senders") == claims_before
+        assert await store.find_lead_id_by_message(conn, CHAT, 1, niche_id) == LEAD_ID
+        assert conn.in_transaction is False
     finally:
         await conn.close()
 
@@ -371,8 +379,13 @@ async def test_heartbeat_written_after_a_replay_is_kept(tmp_path):
     conn, niche_id = await open_seeded(tmp_path)
     try:
         await store.accept_match(conn, make_lead(niche_id), cutoff=CUTOFF)
-        replay = make_lead(niche_id, lead_id=SECOND_ID)
-        assert await store.accept_match(conn, replay, cutoff=CUTOFF) == "replay"
+        replay = make_lead(
+            niche_id, lead_id=SECOND_ID, created_at="2026-11-30T10:00:00.000Z"
+        )
+        assert (
+            await store.accept_match(conn, replay, cutoff=CUTOFF_AFTER_CLAIM)
+            == "replay"
+        )
 
         await store.upsert_heartbeat(conn, CHAT, "2026-11-29T10:06:00.000Z", 1)
 
