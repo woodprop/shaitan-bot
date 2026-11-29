@@ -221,10 +221,26 @@ def register_ingest(
 def make_edit_handler(
     allowlist: Mapping[int, Chat], *, queue: asyncio.Queue
 ) -> Callable[[Any], Awaitable[None]]:
-    """Skeleton: the real edit handler follows in the GREEN step."""
+    """Return the MessageEdited callback: one ``edit_seen`` audit item, never a lead (D-34).
+
+    Only the new text length is recorded; the handler never reads the leads table and never
+    queues an :class:`IngestedMessage`, so an edit cannot create, change or remove a lead.
+    """
 
     async def on_edit(event):
-        return None
+        if allowlist.get(event.chat_id) is None:
+            return
+        message = event.message
+        queue.put_nowait(
+            AuditOnly(
+                "edit_seen",
+                event.chat_id,
+                message.id,
+                event.sender_id,
+                audit.edit_seen(len(message.message or "")),
+            )
+        )
+        logger.debug("message edit seen chat_id=%s message_id=%s", event.chat_id, message.id)
 
     return on_edit
 
@@ -232,14 +248,34 @@ def make_edit_handler(
 def make_delete_handler(
     allowlist: Mapping[int, Chat], *, queue: asyncio.Queue
 ) -> Callable[[Any], Awaitable[None]]:
-    """Skeleton: the real delete handler follows in the GREEN step."""
+    """Return the MessageDeleted callback: one ``delete_seen`` audit item for the batch.
+
+    A delete event may carry no chat id (research P13). It is recorded with a NULL chat id
+    because the chat cannot be ruled out; a known chat that is not allowlisted is ignored.
+    A deletion never removes a lead (D-34).
+    """
 
     async def on_delete(event):
-        return None
+        chat_id = event.chat_id
+        if chat_id is not None and allowlist.get(chat_id) is None:
+            return
+        deleted_ids = list(event.deleted_ids)
+        queue.put_nowait(AuditOnly("delete_seen", chat_id, None, None, audit.delete_seen(deleted_ids)))
+        logger.debug("message delete seen chat_id=%s count=%d", chat_id, len(deleted_ids))
 
     return on_delete
 
 
-def register_edit_delete(client: Any, allowlist: Mapping[int, Chat], *, queue: asyncio.Queue):
-    """Skeleton: the real registration follows in the GREEN step."""
-    return make_edit_handler(allowlist, queue=queue), make_delete_handler(allowlist, queue=queue)
+def register_edit_delete(
+    client: Any, allowlist: Mapping[int, Chat], *, queue: asyncio.Queue
+) -> tuple[Callable[[Any], Awaitable[None]], Callable[[Any], Awaitable[None]]]:
+    """Attach the edit and delete handlers to ``client`` and return ``(edit, delete)``.
+
+    Both builders are bare: the allowlist check lives in the handlers so it can be reloaded.
+    The ``allowlist`` parameter extends the D-42 shape so unmonitored chats are ignored.
+    """
+    edit = make_edit_handler(allowlist, queue=queue)
+    delete = make_delete_handler(allowlist, queue=queue)
+    client.add_event_handler(edit, events.MessageEdited())
+    client.add_event_handler(delete, events.MessageDeleted())
+    return edit, delete
