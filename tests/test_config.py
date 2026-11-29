@@ -127,6 +127,7 @@ def test_state_settings_needs_no_credentials(clean_env, tmp_path):
     assert settings.lock_path == tmp_path / "shaitan.lock"
     assert settings.session_path == tmp_path / "shaitan"
     assert settings.session_path.suffix == ""
+    assert settings.spool_path == tmp_path / "ingest.spool"
 
 
 def test_state_dir_from_env_and_default(clean_env, tmp_path):
@@ -143,6 +144,7 @@ def test_settings_extends_state_settings(settings_factory, tmp_path):
     assert isinstance(settings, StateSettings)
     assert isinstance(settings, Settings)
     assert settings.db_path.parent == tmp_path / "state"
+    assert settings.spool_path == settings.state_dir / "ingest.spool"
 
 
 # --- rule-engine knobs (D-18, D-21 items 1 and 2) -------------------------------------

@@ -6,9 +6,10 @@ Plain frozen data, no I/O imports. The handler builds them from cached event dat
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 AuditEvent = Literal[
     "hygiene_filtered",
@@ -38,6 +39,16 @@ class IngestedMessage:
     text: str
     message_ts: datetime
     sender_cached: bool
+    spooled: bool = False
+    recovered: bool = False
+
+
+def to_record(item: IngestedMessage) -> dict[str, Any]:
+    raise NotImplementedError
+
+
+def from_record(record: Mapping[str, Any]) -> IngestedMessage:
+    raise ValueError("skeleton")
 
 
 @dataclass(frozen=True, slots=True)
