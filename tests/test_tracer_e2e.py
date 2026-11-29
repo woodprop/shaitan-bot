@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 from telethon import events
@@ -12,9 +14,18 @@ from telethon import events
 import shaitan.ingest as ingest_module
 from shaitan.db import SCHEMA_VERSION, add_chat, load_allowlist, migrate, open_db
 from shaitan.ingest import RECORD_FIELDS, register_ingest
+from shaitan.lead.items import AuditOnly
 
 ALLOWED_CHAT = -1001234567890
 FOREIGN_CHAT = -1009999999999
+# A few seconds after the default make_event date, so every test message is fresh.
+NOW = datetime(2026, 11, 23, 10, 0, 5, tzinfo=UTC)
+
+
+def _register(client, allowlist, queue):
+    return register_ingest(
+        client, allowlist, queue=queue, max_age_s=600, now=lambda: NOW, trace=True
+    )
 
 
 class RecordingClient:
@@ -50,7 +61,7 @@ async def test_allowlisted_messages_become_json_lines(
         await conn.close()
 
     client = RecordingClient()
-    register_ingest(client, allowlist)
+    _register(client, allowlist, asyncio.Queue())
     assert isinstance(client.builder, events.NewMessage)
 
     texts = {
@@ -100,20 +111,25 @@ async def test_foreign_chat_and_null_sender_edges(tmp_path, capsys, make_event):
     finally:
         await conn.close()
 
+    queue: asyncio.Queue = asyncio.Queue()
     client = RecordingClient()
-    register_ingest(client, allowlist)
+    _register(client, allowlist, queue)
 
     await client.callback(make_event(FOREIGN_CHAT, 1, "nope"))
     assert capsys.readouterr().out == ""
+    assert queue.empty()
 
-    # Anonymous-admin / channel post: no sender id, emitted as null.
+    # Anonymous-admin / channel post: no sender id, so hygiene drops it with an audit item
+    # and nothing is traced on stdout.
     event = make_event(ALLOWED_CHAT, 2, "channel post", sender_id=None, username=None)
     event.message.sender = None
     await client.callback(event)
-    record = json.loads(capsys.readouterr().out)
-    assert record["sender_id"] is None
-    assert record["sender_username"] is None
-    assert record["sender_display_name"] == ""
+    assert capsys.readouterr().out == ""
+    item = queue.get_nowait()
+    assert isinstance(item, AuditOnly)
+    assert item.event_type == "hygiene_filtered"
+    assert json.loads(item.details) == {"reason": "no_sender"}
+    assert queue.empty()
 
 
 def test_handler_body_has_no_await():

@@ -6,16 +6,23 @@ import asyncio
 import io
 import logging
 import uuid
+from datetime import UTC, datetime
 
 from lead_support import CHAT, build_engine, fetch_all, seed_basic
 
 from shaitan.config import StateSettings
 from shaitan.db import DB_FILENAME, Chat, open_db
 from shaitan.ingest import make_handler
-from shaitan.lead.items import WORKER_STOP, IngestedMessage
+from shaitan.lead.items import WORKER_STOP, AuditOnly, IngestedMessage
 from shaitan.lead.worker import run_worker
 
 TEXT = "Нужен ремонт квартиры"
+# A few seconds after the default make_event date, so every test message is fresh.
+_NOW = datetime(2026, 11, 23, 10, 0, 5, tzinfo=UTC)
+
+
+def _now() -> datetime:
+    return _NOW
 
 
 def _settings(tmp_path) -> StateSettings:
@@ -32,7 +39,7 @@ async def _run_pipeline(tmp_path, events):
         queue: asyncio.Queue = asyncio.Queue()
         lock = asyncio.Lock()
         allowlist = {CHAT: Chat(id=CHAT, title="Test Chat", username="testchat", added_at="x")}
-        handler = make_handler(allowlist, out=io.StringIO(), queue=queue)
+        handler = make_handler(allowlist, out=io.StringIO(), queue=queue, max_age_s=600, now=_now)
         for event in events:
             await handler(event)
         queue.put_nowait(WORKER_STOP)
@@ -114,7 +121,7 @@ async def test_handler_enqueues_without_touching_sqlite(tmp_path, make_event):
 
     queue: asyncio.Queue = asyncio.Queue()
     allowlist = {CHAT: Chat(id=CHAT, title=None, username=None, added_at="x")}
-    handler = make_handler(allowlist, out=io.StringIO(), queue=queue)
+    handler = make_handler(allowlist, out=io.StringIO(), queue=queue, max_age_s=600, now=_now)
 
     await handler(make_event(CHAT, 5, TEXT))
 
@@ -127,11 +134,14 @@ async def test_handler_enqueues_without_touching_sqlite(tmp_path, make_event):
     assert item.sender_cached is True
 
 
-async def test_handler_skips_queue_without_sender_id(make_event):
+async def test_handler_turns_missing_sender_id_into_a_hygiene_item(make_event):
     queue: asyncio.Queue = asyncio.Queue()
     allowlist = {CHAT: Chat(id=CHAT, title="Test Chat", username=None, added_at="x")}
-    handler = make_handler(allowlist, out=io.StringIO(), queue=queue)
+    handler = make_handler(allowlist, out=io.StringIO(), queue=queue, max_age_s=600, now=_now)
 
     await handler(make_event(CHAT, 1, TEXT, sender_id=None))
 
+    (item,) = [queue.get_nowait()]
+    assert isinstance(item, AuditOnly)
+    assert (item.event_type, item.chat_id, item.message_id) == ("hygiene_filtered", CHAT, 1)
     assert queue.empty()

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -34,7 +36,16 @@ async def _burst(make_event, count: int = 20, first_id: int = 101) -> list[str]:
     """Drive the real ingest handler and return its stdout split on newline only."""
     out = io.StringIO()
     allowlist = {CHAT: Chat(id=CHAT, title="Test Chat", username=None, added_at="x")}
-    handler = make_handler(allowlist, out=out)
+    # A few seconds after the default event date: every burst message is fresh.
+    now = datetime(2026, 11, 23, 10, 0, 5, tzinfo=UTC)
+    handler = make_handler(
+        allowlist,
+        queue=asyncio.Queue(),
+        max_age_s=600,
+        now=lambda: now,
+        trace=True,
+        out=out,
+    )
     for offset in range(count):
         text = TEXTS[offset % len(TEXTS)]
         await handler(make_event(CHAT, first_id + offset, text))
