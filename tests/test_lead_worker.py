@@ -29,12 +29,13 @@ from lead_support import (
     seed_extra_keyword,
     seed_niche_stopword,
     seed_second_niche,
+    seed_unlintable_regex,
 )
 
 from shaitan.config import StateSettings
 from shaitan.db import DB_FILENAME
-from shaitan.lead import clock, worker
-from shaitan.lead.items import WORKER_STOP
+from shaitan.lead import audit, clock, worker
+from shaitan.lead.items import WORKER_STOP, AuditOnly
 from shaitan.lead.store import open_writer
 from shaitan.rules.models import Match
 
@@ -502,3 +503,349 @@ async def test_info_logs_carry_ids_and_never_message_text(env, monkeypatch, capl
     assert any(m.startswith("audit logged") for m in messages)
     assert any(r.levelno >= logging.ERROR for r in caplog.records)
     _assert_no_text(caplog)
+
+
+# --- audit-only items (INGEST-04, D-34, D-50) --------------------------------------
+
+
+class _ForbiddenEngine:
+    """An engine that fails the test if the worker evaluates an audit-only item."""
+
+    def niches_for_chat(self, chat_id):
+        raise AssertionError("audit-only items must not look up niches")
+
+    def evaluate(self, text, niche_ids):
+        raise AssertionError("audit-only items must not be evaluated")
+
+
+async def _drain(env, engine, *items, now=NOW) -> None:
+    queue: asyncio.Queue = asyncio.Queue()
+    for item in items:
+        queue.put_nowait(item)
+    queue.put_nowait(WORKER_STOP)
+    await worker.run_worker(env.conn, engine, queue, env.settings, env.lock, now=fixed_clock(now))
+
+
+async def test_edit_seen_becomes_one_audit_row_and_no_lead(env):
+    item = AuditOnly(
+        event_type="edit_seen",
+        chat_id=CHAT,
+        message_id=5,
+        sender_id=111,
+        details=audit.edit_seen(42),
+    )
+
+    await _drain(env, _ForbiddenEngine(), item)
+
+    assert await env.leads() == []
+    (row,) = await env.audits()
+    assert row[0] == "edit_seen"
+    assert row[4:7] == (CHAT, 5, 111)
+    assert (row[1], row[2], row[3], row[7]) == (None, None, None, None)
+    assert row[8] == '{"new_len":42}'
+    assert await fetch_all(env.conn, "SELECT 1 FROM seen_senders") == []
+
+
+async def test_delete_seen_without_chat_id_keeps_a_null_chat(env):
+    item = AuditOnly(
+        event_type="delete_seen",
+        chat_id=None,
+        message_id=None,
+        sender_id=None,
+        details=audit.delete_seen([7, 8]),
+    )
+
+    await _drain(env, _ForbiddenEngine(), item)
+
+    (row,) = await env.audits()
+    assert row[0] == "delete_seen"
+    assert row[4:7] == (None, None, None)
+    assert json.loads(row[8]) == {"message_ids": [7, 8]}
+
+
+async def test_hygiene_filtered_row_carries_the_reason_and_age(env):
+    items = [
+        AuditOnly("hygiene_filtered", CHAT, 3, 111, audit.hygiene_filtered("too_old", 700)),
+        AuditOnly("hygiene_filtered", CHAT, 4, 111, audit.hygiene_filtered("bot_sender")),
+    ]
+
+    await _drain(env, _ForbiddenEngine(), *items)
+
+    rows = await env.audits("hygiene_filtered")
+    assert [json.loads(row[8]) for row in rows] == [
+        {"reason": "too_old", "age_s": 700},
+        {"reason": "bot_sender"},
+    ]
+    assert await env.leads() == []
+
+
+async def test_audit_only_row_uses_the_worker_clock(env):
+    item = AuditOnly("edit_seen", CHAT, 5, 111, audit.edit_seen(1))
+
+    await _drain(env, _ForbiddenEngine(), item)
+
+    assert await fetch_all(env.conn, "SELECT created_at FROM match_audit") == [
+        (clock.format_ts(NOW),)
+    ]
+
+
+# --- skipped regexes, once per ruleset load (D-51) ---------------------------------
+
+
+async def _skipped_rows(env) -> list[tuple[Any, ...]]:
+    return await env.audits("skipped_regex")
+
+
+async def test_skipped_regex_is_audited_once_for_five_messages(env):
+    regex_id = await seed_unlintable_regex(env.conn, env.niche_a)
+    engine = await env.engine()
+    assert regex_id in engine.ruleset.skipped_regex_ids
+
+    for message_id in range(1, 6):
+        await env.process(engine, make_item(text=TEXT, message_id=message_id))
+
+    (row,) = await _skipped_rows(env)
+    assert row[3] == "regex"
+    assert row[4:6] == (None, None)
+    assert row[2] == regex_id
+    assert json.loads(row[8]) == {"rule_id": regex_id}
+
+
+async def test_reload_audits_only_the_newly_skipped_ids(env):
+    first = await seed_unlintable_regex(env.conn, env.niche_a)
+    engine = await env.engine()
+    await env.process(engine, make_item(text=TEXT, message_id=1))
+    assert [row[2] for row in await _skipped_rows(env)] == [first]
+
+    second = await seed_unlintable_regex(env.conn, env.niche_a)
+    assert await engine.reload() is True
+    assert set(engine.ruleset.skipped_regex_ids) == {first, second}
+    await env.process(engine, make_item(text=TEXT, message_id=2))
+    await env.process(engine, make_item(text=TEXT, message_id=3))
+
+    assert [row[2] for row in await _skipped_rows(env)] == [first, second]
+
+
+async def test_failed_skipped_regex_audit_is_retried_on_the_next_message(env, monkeypatch):
+    regex_id = await seed_unlintable_regex(env.conn, env.niche_a)
+    engine = await env.engine()
+    real_insert = worker.insert_audit
+    failures = []
+
+    async def flaky_insert(conn, **kwargs):
+        if kwargs["event_type"] == "skipped_regex" and not failures:
+            failures.append(kwargs["rule_id"])
+            raise sqlite3.OperationalError("database is locked")
+        return await real_insert(conn, **kwargs)
+
+    monkeypatch.setattr(worker, "insert_audit", flaky_insert)
+
+    await env.process(engine, make_item(text=TEXT, message_id=1))
+    assert await _skipped_rows(env) == []
+    await env.process(engine, make_item(text=TEXT, message_id=2))
+    await env.process(engine, make_item(text=TEXT, message_id=3))
+
+    assert failures == [regex_id]
+    assert [row[2] for row in await _skipped_rows(env)] == [regex_id]
+
+
+# --- per-item failure policy (D-49) ------------------------------------------------
+
+
+async def test_poisoned_message_does_not_stop_the_worker(env, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    engine = await env.engine()
+    real_niches = engine.niches_for_chat
+    monkeypatch.setattr(
+        engine,
+        "niches_for_chat",
+        lambda chat_id: (env.niche_a,) if chat_id == -555 else real_niches(chat_id),
+    )
+    poisoned = make_item(chat_id=-555, text=TEXT, message_id=10)
+    valid = make_item(text=TEXT, message_id=11)
+
+    await _drain(env, engine, poisoned, valid)
+
+    (lead,) = await env.leads()
+    assert lead[4] == 11
+    assert env.conn.in_transaction is False
+    claims = await fetch_all(env.conn, "SELECT niche_id, sender_id, lead_id FROM seen_senders")
+    assert claims == [(env.niche_a, 111, lead[5])]
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors
+    assert any("chat_id=-555" in m and "message_id=10" in m for m in errors)
+    _assert_no_text(caplog)
+
+
+async def test_unknown_item_type_logs_one_warning_and_the_loop_continues(env, caplog):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    engine = await env.engine()
+
+    await _drain(env, engine, object(), 42, make_item(text=TEXT, message_id=1))
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2
+    assert "type=object" in warnings[0]
+    assert "type=int" in warnings[1]
+    assert len(await env.leads()) == 1
+
+
+async def test_run_worker_survives_an_exception_inside_process_message(env, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    engine = await env.engine()
+    real_process = worker.process_message
+
+    async def exploding(conn, engine, item, settings, lock, state, now):
+        if item.message_id == 1:
+            raise RuntimeError("boom")
+        await real_process(conn, engine, item, settings, lock, state, now)
+
+    monkeypatch.setattr(worker, "process_message", exploding)
+
+    await _drain(
+        env, engine, make_item(text=TEXT, message_id=1), make_item(text=TEXT, message_id=2)
+    )
+
+    (lead,) = await env.leads()
+    assert lead[4] == 2
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(f"chat_id={CHAT}" in m and "message_id=1" in m for m in errors)
+    _assert_no_text(caplog)
+
+
+# --- queue depth warning (D-41) ----------------------------------------------------
+
+
+def _depth_settings(tmp_path, depth: int) -> StateSettings:
+    return StateSettings(_env_file=None, state_dir=tmp_path, ingest_queue_warn_depth=depth)
+
+
+def _depth_warnings(caplog) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "queue depth" in r.getMessage()
+    ]
+
+
+async def test_depth_warning_fires_once_per_upward_crossing(env, tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    settings = _depth_settings(tmp_path, 2)
+    engine = await env.engine()
+    queue: asyncio.Queue = asyncio.Queue()
+    for message_id in range(1, 6):
+        queue.put_nowait(make_item(text="Привет всем", message_id=message_id))
+    queue.put_nowait(WORKER_STOP)
+
+    await worker.run_worker(env.conn, engine, queue, settings, env.lock, now=fixed_clock(NOW))
+
+    warnings = _depth_warnings(caplog)
+    assert len(warnings) == 1
+    assert "depth=6" in warnings[0]
+    assert "threshold=2" in warnings[0]
+
+
+async def test_depth_warning_repeats_only_after_the_depth_dropped_and_rose_again(
+    env, tmp_path, caplog
+):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    settings = _depth_settings(tmp_path, 2)
+    engine = await env.engine()
+    queue: asyncio.Queue = asyncio.Queue()
+    task = asyncio.create_task(
+        worker.run_worker(env.conn, engine, queue, settings, env.lock, now=fixed_clock(NOW))
+    )
+    await asyncio.sleep(0)
+
+    for batch in range(2):
+        for index in range(5):
+            queue.put_nowait(make_item(text="Привет всем", message_id=batch * 10 + index + 1))
+        await asyncio.wait_for(queue.join(), timeout=10)
+        assert len(_depth_warnings(caplog)) == batch + 1
+
+    queue.put_nowait(WORKER_STOP)
+    await asyncio.wait_for(task, timeout=10)
+
+
+# --- drain on WORKER_STOP ----------------------------------------------------------
+
+
+async def test_worker_stop_drains_earlier_items_and_leaves_later_ones(env):
+    engine = await env.engine()
+    queue: asyncio.Queue = asyncio.Queue()
+    queue.put_nowait(make_item(text=TEXT, message_id=1))
+    queue.put_nowait(make_item(text="Привет всем", message_id=2))
+    queue.put_nowait(WORKER_STOP)
+    queue.put_nowait(make_item(text=TEXT, message_id=3))
+
+    await asyncio.wait_for(
+        worker.run_worker(env.conn, engine, queue, env.settings, env.lock, now=fixed_clock(NOW)),
+        timeout=10,
+    )
+
+    assert [row[4] for row in await env.leads()] == [1]
+    assert [row[2] for row in await env.heartbeats()] == [2]
+    assert queue.qsize() == 1
+    # Everything dequeued, STOP included, was acknowledged: only the leftover is unfinished.
+    queue.get_nowait()
+    queue.task_done()
+    await asyncio.wait_for(queue.join(), timeout=1)
+
+
+# --- watch_worker (D-49) -----------------------------------------------------------
+
+
+async def _settle(task) -> None:
+    await asyncio.gather(task, return_exceptions=True)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+
+async def test_watch_worker_reports_a_task_that_raised(caplog):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    failures: list[BaseException] = []
+
+    async def dying():
+        raise RuntimeError("worker exploded")
+
+    task = asyncio.create_task(dying())
+    worker.watch_worker(task, failures.append)
+    await _settle(task)
+
+    assert len(failures) == 1
+    assert isinstance(failures[0], RuntimeError)
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1
+    assert "RuntimeError" in errors[0].getMessage()
+
+
+async def test_watch_worker_stays_silent_after_a_normal_stop(env, caplog):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    failures: list[BaseException] = []
+    engine = await env.engine()
+    queue: asyncio.Queue = asyncio.Queue()
+    queue.put_nowait(WORKER_STOP)
+    task = asyncio.create_task(worker.run_worker(env.conn, engine, queue, env.settings, env.lock))
+    worker.watch_worker(task, failures.append)
+    await _settle(task)
+
+    assert failures == []
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_watch_worker_stays_silent_for_a_cancelled_task(caplog):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    failures: list[BaseException] = []
+
+    async def forever():
+        await asyncio.sleep(3600)
+
+    task = asyncio.create_task(forever())
+    worker.watch_worker(task, failures.append)
+    await asyncio.sleep(0)
+    task.cancel()
+    await _settle(task)
+
+    assert task.cancelled()
+    assert failures == []
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
