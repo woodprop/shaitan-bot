@@ -617,7 +617,7 @@ async def test_reload_audits_only_the_newly_skipped_ids(env):
     await env.process(engine, make_item(text=TEXT, message_id=1))
     assert [row[2] for row in await _skipped_rows(env)] == [first]
 
-    second = await seed_unlintable_regex(env.conn, env.niche_a)
+    second = await seed_unlintable_regex(env.conn, env.niche_a, r"(b)\1.*c.*d")
     assert await engine.reload() is True
     assert set(engine.ruleset.skipped_regex_ids) == {first, second}
     await env.process(engine, make_item(text=TEXT, message_id=2))

@@ -5,6 +5,10 @@
 first match of every niche through the atomic accept gate, then writes the audit rows and
 the chat heartbeat, all under the one shared write lock (D-53).
 
+``AuditOnly`` items (hygiene rejects, edits, deletes) become ``match_audit`` rows and never
+touch ``leads`` or the rule engine (INGEST-04). Broken regexes are audited once per ruleset
+load (D-51). :func:`watch_worker` gives the composition root a done-callback for a dead task.
+
 Failure policy: a failure in one gate run, one audit row or the heartbeat is logged with ids
 only and never blocks, delays or rolls back a lead (D-40, D-47). An exception while handling
 one item is logged with ids only and the loop carries on. Logs never carry message text,
@@ -15,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -24,7 +29,7 @@ import aiosqlite
 
 from shaitan.lead import audit, clock
 from shaitan.lead.ids import new_lead_id
-from shaitan.lead.items import WORKER_STOP, IngestedMessage
+from shaitan.lead.items import WORKER_STOP, AuditOnly, IngestedMessage
 from shaitan.lead.store import (
     GateOutcome,
     NewLead,
@@ -81,10 +86,13 @@ async def run_worker(
     while True:
         item = await queue.get()
         try:
+            _check_depth(queue, settings, state)
             if item is WORKER_STOP:
                 return
             if isinstance(item, IngestedMessage):
                 await process_message(conn, engine, item, settings, lock, state, clock_now)
+            elif isinstance(item, AuditOnly):
+                await process_audit(conn, item, lock, clock_now)
             else:
                 logger.warning("unknown queue item type=%s", type(item).__name__)
         except Exception:
@@ -95,6 +103,74 @@ async def run_worker(
             )
         finally:
             queue.task_done()
+
+
+def _check_depth(queue: asyncio.Queue, settings: Any, state: WorkerState) -> None:
+    """Warn once per upward crossing of ``ingest_queue_warn_depth`` (D-41).
+
+    Called right after an item was dequeued, so the depth counts that item too. The flag is
+    cleared as soon as the depth is below the threshold, which re-arms the warning.
+    """
+    depth = queue.qsize() + 1
+    threshold = settings.ingest_queue_warn_depth
+    if depth < threshold:
+        state.depth_warned = False
+    elif not state.depth_warned:
+        state.depth_warned = True
+        logger.warning("ingest queue depth=%d threshold=%d", depth, threshold)
+
+
+def watch_worker(task: asyncio.Task, on_failure: Callable[[BaseException], None]) -> None:
+    """Attach a done-callback that reports a worker task that ended with an exception (D-49).
+
+    A normal return (after ``WORKER_STOP``) and a cancellation are silent. Otherwise one
+    ERROR line names the exception type and the traceback frames, never the exception
+    value, and ``on_failure`` is called once with the exception.
+    """
+
+    def _done(finished: asyncio.Task) -> None:
+        if finished.cancelled():
+            return
+        exc = finished.exception()
+        if exc is None:
+            return
+        logger.error(
+            "worker task failed exc_type=%s frames=%s",
+            type(exc).__name__,
+            "".join(traceback.format_tb(exc.__traceback__)).strip(),
+        )
+        on_failure(exc)
+
+    task.add_done_callback(_done)
+
+
+async def process_audit(
+    conn: aiosqlite.Connection,
+    item: AuditOnly,
+    lock: asyncio.Lock,
+    now: Callable[[], datetime],
+) -> None:
+    """Write one audit-only item as a ``match_audit`` row; never touches ``leads``."""
+    async with lock:
+        await insert_audit(
+            conn,
+            created_at=clock.format_ts(now()),
+            event_type=item.event_type,
+            chat_id=item.chat_id,
+            message_id=item.message_id,
+            niche_id=None,
+            rule_id=None,
+            rule_type=None,
+            sender_id=item.sender_id,
+            lead_id=None,
+            details=item.details,
+        )
+    logger.info(
+        "audit logged event_type=%s chat_id=%s message_id=%s",
+        item.event_type,
+        item.chat_id,
+        item.message_id,
+    )
 
 
 async def process_message(
@@ -122,6 +198,7 @@ async def process_message(
             suppressed = await _run_gates(conn, evaluation.matches, item, lock, created_at, cutoff)
             await _audit_suppressed(conn, suppressed, item, lock, created_at)
             await _audit_vetoed(conn, evaluation.vetoed, item, lock, created_at)
+        await _audit_skipped_regexes(conn, engine, state, lock, created_at)
     except Exception:
         logger.exception(
             "message processing failed chat_id=%s message_id=%s", item.chat_id, item.message_id
@@ -242,7 +319,7 @@ async def _audit_vetoed(
 ) -> None:
     """Write one ``vetoed`` row per vetoed niche, best effort."""
     for niche_id, veto in vetoed.items():
-        written = await _insert_audit_best_effort(
+        await _insert_audit_best_effort(
             conn,
             lock,
             created_at=created_at,
@@ -256,8 +333,41 @@ async def _audit_vetoed(
             lead_id=None,
             details=audit.vetoed(veto.stopword_id, veto.scope),
         )
+
+
+async def _audit_skipped_regexes(
+    conn: aiosqlite.Connection,
+    engine: Any,
+    state: WorkerState,
+    lock: asyncio.Lock,
+    created_at: str,
+) -> None:
+    """Audit each skipped regex id once per ruleset load (D-51).
+
+    The rows are not tied to a chat or message: a broken pattern is a property of the
+    ruleset. An id whose insert failed stays unaudited and is retried on the next message;
+    an id that leaves the skipped set and returns is audited again.
+    """
+    skipped = frozenset(engine.ruleset.skipped_regex_ids)
+    audited = set(state.audited_skipped & skipped)
+    for rule_id in sorted(skipped - audited):
+        written = await _insert_audit_best_effort(
+            conn,
+            lock,
+            created_at=created_at,
+            event_type="skipped_regex",
+            chat_id=None,
+            message_id=None,
+            niche_id=None,
+            rule_id=rule_id,
+            rule_type="regex",
+            sender_id=None,
+            lead_id=None,
+            details=audit.skipped_regex(rule_id),
+        )
         if written:
-            _log_audit("vetoed", item.chat_id, item.message_id, niche_id)
+            audited.add(rule_id)
+    state.audited_skipped = frozenset(audited)
 
 
 async def _insert_audit_best_effort(
@@ -300,6 +410,7 @@ async def _insert_audit_best_effort(
             niche_id,
         )
         return False
+    _log_audit(event_type, chat_id, message_id, niche_id)
     return True
 
 

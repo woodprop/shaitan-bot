@@ -38,7 +38,7 @@ NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=UTC)
 
 # A backreference plus two unbounded repeats: the rule lint rejects it, so the engine
 # reports its id in ``skipped_regex_ids`` instead of compiling it.
-UNLINTABLE_REGEX = r"(a).*b.*c"
+UNLINTABLE_REGEX = r"(a)\1.*b.*c"
 
 
 async def seed_basic(conn: aiosqlite.Connection, chat_id: int = CHAT) -> int:
@@ -156,6 +156,8 @@ async def seed_extra_chat(
     await add_chat(conn, chat_id, title, None)
 
 
-async def seed_unlintable_regex(conn: aiosqlite.Connection, niche_id: int) -> int:
-    """Insert the unlintable backreference regex straight into the regexes table."""
-    return await add_regex(conn, niche_id, UNLINTABLE_REGEX)
+async def seed_unlintable_regex(
+    conn: aiosqlite.Connection, niche_id: int, pattern: str = UNLINTABLE_REGEX
+) -> int:
+    """Insert an unlintable backreference regex straight into the regexes table."""
+    return await add_regex(conn, niche_id, pattern)
