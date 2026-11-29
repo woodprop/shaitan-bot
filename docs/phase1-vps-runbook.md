@@ -153,6 +153,13 @@ stdout carries JSON records only (one line per message, UTF-8); logs go to stder
 holds data only. The `tee` lets you watch records appear while they are saved. `var/` is git-ignored.
 Expected stderr line once connected: `service ready chats=1`.
 
+> **Since Phase 3 the per-message JSON line is a DEBUG trace.** The service now writes it to stdout
+> only when `LOG_LEVEL=DEBUG` is set, so the capture command above becomes
+> `LOG_LEVEL=DEBUG uv run python -m shaitan.main | tee var/burst.jsonl`. The lines carry the full message
+> text, so remove the variable again after the capture. At the default INFO level stdout stays empty and
+> the matched leads are read from the `leads` table. The restart check for Phase 3 (stop, start again,
+> exactly one lead, nothing stale) is block HC-P3-4 in section 8.
+
 Stop the service with Ctrl+C or `kill -TERM <pid>`. It disconnects cleanly and exits 0. Message text in
 `var/burst.jsonl` is real business data; section 9 deletes it.
 
@@ -231,12 +238,54 @@ list in `.planning/ROADMAP.md`.
 >
 > Why a human: real posting from another account and a person judging "within seconds".
 
+Since Phase 3 these lines only appear with `LOG_LEVEL=DEBUG` set on the service (see section 7); without
+it the first checkbox above sees an empty stdout. Hygiene also drops the account's own messages, bot
+messages, forwards, empty messages and messages older than `INGEST_MAX_MESSAGE_AGE_S` before the trace
+line is written, so post plain text from the second account.
+
 Checker details: `scripts/check_ingest_output.py` needs no credentials and no database. It verifies that
 every line is a JSON object (stdout is pure data, D-07), that the keys are exactly the eight D-08
 fields in order, that `ts` is `YYYY-MM-DDTHH:MM:SS.mmmZ`, that every `chat_id` is allowlisted and that
 `message_id` strictly increases within a chat. Exit codes: 0 OK, 1 violations (per-line reasons printed
 with line numbers), 2 unreadable input or bad usage. An empty capture fails (exit 1): a run that
 captured nothing proves nothing. Several chats: `--allow=-100111,-100222` or repeat `--allow`.
+
+### HC-P3-4: stop, restart, stale skip, exactly once (Phase 3 success criterion 4, INGEST-06)
+
+> **HUMAN-CHECK HC-P3-4**
+>
+> Run once on the existing dedicated account before Phase 3 is closed (before `/gsd-verify-work`).
+> systemd is not needed: the service runs under the same raw `uv run` command as HC-1 to HC-5.
+>
+> - [ ] Precondition: the allowlisted chat is mapped to a niche with a keyword the test messages will
+>   hit. `uv run python -m shaitan.cli niches mappings` and `uv run python -m shaitan.cli keywords list`
+>   show it; otherwise add it with `niches add`, `keywords add` and `niches map`. Every test message
+>   carries one unique marker word next to the keyword. Define a read-only query helper in the shell
+>   (use the `STATE_DIR` path instead of `var` when it is set):
+>   ```bash
+>   q() { uv run python -c "import sqlite3,sys; c=sqlite3.connect('file:var/shaitan.db?mode=ro', uri=True); [print(*r, sep=' | ') for r in c.execute(sys.argv[1])]" "$1"; }
+>   ```
+> - [ ] Start the service with a short age limit, `INGEST_MAX_MESSAGE_AGE_S=60 uv run python -m shaitan.main`,
+>   wait for `service ready chats=<n>` and record the baseline with `q "SELECT count(*) FROM leads"`.
+> - [ ] Post one matching message from the second account. The count rises by one.
+> - [ ] Stop the running process with Ctrl+C or `kill -TERM <pid>`. It exits with code 0 and no traceback.
+>   While it is stopped, post one more matching message from the second account (the stale message) and
+>   wait more than 60 seconds.
+> - [ ] Start the service again with the same command. It prints `service ready chats=<n>` without a
+>   login prompt. Post one more matching message (the fresh message). The count rises by exactly one
+>   more, not two.
+> - [ ] Confirm with queries: exactly one `leads` row carries the fresh marker word in `raw_text`
+>   (`q "SELECT count(*) FROM leads WHERE raw_text LIKE '%<fresh-marker>%'"` prints 1) and none carries
+>   the stale marker word. If Telethon redelivered the stale message,
+>   `q "SELECT event_type, details FROM match_audit ORDER BY created_at DESC LIMIT 5"` shows one
+>   `hygiene_filtered` row for it with reason `too_old`.
+>   `q "SELECT chat_id, message_id, niche_id, count(*) FROM leads GROUP BY chat_id, message_id, niche_id HAVING count(*) > 1"`
+>   returns no row, and the fresh row's `tg_notified_at` and `sheets_appended_at` are still NULL
+>   (`q "SELECT tg_notified_at, sheets_appended_at FROM leads ORDER BY created_at DESC LIMIT 1"`).
+> - [ ] Remove `INGEST_MAX_MESSAGE_AGE_S` from the shell again (`unset INGEST_MAX_MESSAGE_AGE_S` if it was
+>   exported).
+>
+> Why a human: needs the real dedicated account, a second posting account and real timing.
 
 ## 9. Cleanup
 
@@ -259,8 +308,10 @@ Also make sure `.env` was restored from `.env.off` (HC-3) and that no `.env.off`
   cannot be matched to real Telegram Desktop, so the masquerade is not a full fingerprint match.
 - **`catch_up=False` is a restart policy only.** It controls what happens after a restart. Telethon can
   still run its in-session gap recovery after a network drop and deliver earlier messages through the
-  same handler. The Phase 3 age filter (INGEST-06) guards that. This is why check HC-5 looks at posting
-  order and not at the absence of replays.
+  same handler. The Phase 3 age filter (INGEST-06) guards that: a message older than
+  `INGEST_MAX_MESSAGE_AGE_S` is dropped with an audit row, a younger one is processed as live. This is why
+  check HC-5 looks at posting order and not at the absence of replays. The restart behavior is checked live
+  by HC-P3-4 in section 8.
 - **Session file.** It is a credential. A `StringSession` fallback exists in Telethon if the file ever
   proves unreliable on the VPS, but it is not enabled in v1.
 - **Silent deafness is unaddressed.** The Telethon client can stay `.connected` while receiving no

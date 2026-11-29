@@ -394,3 +394,69 @@ def test_checker_detects_entity_and_message_fetch_calls():
         "get_me",
         "iter_messages",
     }
+
+
+# --- the composition root starts the pipeline in the confirmed order (D-42, D-53) --------
+
+# (earlier call, later call): each pair is a line-order rule inside run_service. The worker and
+# purge calls sit inside asyncio.create_task(...), which ast.walk reaches like any other call.
+SERVICE_ORDER: tuple[tuple[str, str], ...] = (
+    ("apply_private_umask", "open_writer"),
+    ("open_writer", "client_factory"),
+    ("run_worker", "client_factory"),
+    ("run_purge", "client_factory"),
+)
+
+
+def call_order_problem(source: str, function_name: str, first: str, second: str) -> str | None:
+    """None when ``first(...)`` is called strictly before ``second(...)`` in the function."""
+    func = find_function(ast.parse(source), function_name)
+    if func is None:
+        return f"async function {function_name} not found"
+    first_line = first_call_line(func, first)
+    second_line = first_call_line(func, second)
+    if first_line is None:
+        return f"{function_name} never calls {first}"
+    if second_line is None:
+        return f"{function_name} never calls {second}"
+    if first_line >= second_line:
+        return (
+            f"{function_name} calls {first} (line {first_line}) "
+            f"at or after {second} (line {second_line})"
+        )
+    return None
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), SERVICE_ORDER, ids=[f"{a}-before-{b}" for a, b in SERVICE_ORDER]
+)
+def test_run_service_starts_the_pipeline_in_order(first, second):
+    problem = call_order_problem(MAIN_PY.read_text(encoding="utf-8"), "run_service", first, second)
+    assert problem is None, f"{MAIN_PY}: {problem}"
+
+
+def test_checker_detects_database_opened_before_the_umask():
+    bad = (
+        "async def run_service(settings, *, client_factory):\n"
+        "    conn = await open_writer(settings.db_path)\n"
+        "    apply_private_umask()\n"
+        "    client = client_factory(settings)\n"
+    )
+    problem = call_order_problem(bad, "run_service", "apply_private_umask", "open_writer")
+    assert problem is not None and "at or after open_writer" in problem
+
+
+def test_checker_detects_worker_created_after_the_client():
+    bad = (
+        "async def run_service(settings, *, client_factory):\n"
+        "    client = client_factory(settings)\n"
+        "    worker = asyncio.create_task(run_worker(conn))\n"
+    )
+    problem = call_order_problem(bad, "run_service", "run_worker", "client_factory")
+    assert problem is not None and "at or after client_factory" in problem
+
+
+def test_checker_detects_a_missing_call():
+    bad = "async def run_service(settings, *, client_factory):\n    client_factory(settings)\n"
+    problem = call_order_problem(bad, "run_service", "run_purge", "client_factory")
+    assert problem is not None and "never calls run_purge" in problem
