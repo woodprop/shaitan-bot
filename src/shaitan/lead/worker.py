@@ -1,12 +1,14 @@
 """The single lead worker: the only task that writes lead rows (D-31, D-48).
 
 ``run_worker`` drains the in-memory queue fed by the NewMessage handler. For each
-:class:`~shaitan.lead.items.IngestedMessage` it evaluates the rule engine once and sends
-every match through the atomic accept gate under the shared write lock.
+:class:`~shaitan.lead.items.IngestedMessage` it evaluates the rule engine once, sends the
+first match of every niche through the atomic accept gate, then writes the audit rows and
+the chat heartbeat, all under the one shared write lock (D-53).
 
-Failure policy: an exception while handling one item is logged with ids only and the loop
-carries on, so one malformed message never stops the pipeline. Logs never carry message
-text, snippets or raw text (D-44).
+Failure policy: a failure in one gate run, one audit row or the heartbeat is logged with ids
+only and never blocks, delays or rolls back a lead (D-40, D-47). An exception while handling
+one item is logged with ids only and the loop carries on. Logs never carry message text,
+snippets or raw text (D-44).
 """
 
 from __future__ import annotations
@@ -14,17 +16,54 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
 import aiosqlite
 
-from shaitan.lead import clock
+from shaitan.lead import audit, clock
 from shaitan.lead.ids import new_lead_id
 from shaitan.lead.items import WORKER_STOP, IngestedMessage
-from shaitan.lead.store import NewLead, accept_match
+from shaitan.lead.store import (
+    GateOutcome,
+    NewLead,
+    accept_match,
+    find_dedup_lead_id,
+    find_lead_id_by_message,
+    insert_audit,
+    upsert_heartbeat,
+)
+from shaitan.rules.models import Match
 
 logger = logging.getLogger("shaitan.lead.worker")
+
+
+@dataclass
+class WorkerState:
+    """Mutable bookkeeping the worker carries between items."""
+
+    audited_skipped: frozenset[int] = frozenset()
+    depth_warned: bool = False
+
+
+def first_match_per_niche(matches: list[Match]) -> list[Match]:
+    """Keep the first :class:`Match` of every niche id, in input order.
+
+    The engine emits one match per (niche, rule) firing, but the dedup key is
+    ``(niche_id, sender_id)`` and the lead key is ``(chat_id, message_id, niche_id)``: a
+    second match of the same niche in one message can never create a lead, and gating it
+    would only audit a false ``dedup_suppressed`` row (DEDUP-04, D-38). The niche ids are
+    tracked, so matches of one niche need not be adjacent.
+    """
+    seen: set[int] = set()
+    kept: list[Match] = []
+    for match in matches:
+        if match.niche_id in seen:
+            continue
+        seen.add(match.niche_id)
+        kept.append(match)
+    return kept
 
 
 async def run_worker(
@@ -37,13 +76,15 @@ async def run_worker(
     now: Callable[[], datetime] | None = None,
 ) -> None:
     """Consume ``queue`` until :data:`WORKER_STOP` is received."""
+    clock_now = now if now is not None else clock.now_utc
+    state = WorkerState()
     while True:
         item = await queue.get()
         try:
             if item is WORKER_STOP:
                 return
             if isinstance(item, IngestedMessage):
-                await process_message(conn, engine, item, settings, lock, now)
+                await process_message(conn, engine, item, settings, lock, state, clock_now)
             else:
                 logger.warning("unknown queue item type=%s", type(item).__name__)
         except Exception:
@@ -62,14 +103,43 @@ async def process_message(
     item: IngestedMessage,
     settings: Any,
     lock: asyncio.Lock,
-    now: Callable[[], datetime] | None = None,
+    state: WorkerState,
+    now: Callable[[], datetime],
 ) -> None:
-    """Evaluate one message and run every match through the accept gate."""
-    clock_now = now if now is not None else clock.now_utc
-    niches = engine.niches_for_chat(item.chat_id)
-    evaluation = engine.evaluate(item.text, niches)
-    for match in evaluation.matches:
-        current = clock_now()
+    """Evaluate one message: gates first, then audits, then the heartbeat.
+
+    ``now`` is read once; its value is the receipt time used for the dedup cutoff, the lead
+    ``created_at`` and the heartbeat (research P20). Every store call runs under ``lock``.
+    """
+    started = now()
+    created_at = clock.format_ts(started)
+    try:
+        cutoff = clock.format_ts(started - timedelta(seconds=settings.dedup_window_s))
+        niche_ids = engine.niches_for_chat(item.chat_id)
+        evaluation = engine.evaluate(item.text, niche_ids) if niche_ids else None
+        suppressed: list[tuple[GateOutcome, Match]] = []
+        if evaluation is not None:
+            suppressed = await _run_gates(conn, evaluation.matches, item, lock, created_at, cutoff)
+            await _audit_suppressed(conn, suppressed, item, lock, created_at)
+            await _audit_vetoed(conn, evaluation.vetoed, item, lock, created_at)
+    except Exception:
+        logger.exception(
+            "message processing failed chat_id=%s message_id=%s", item.chat_id, item.message_id
+        )
+    await _heartbeat(conn, item, lock, created_at)
+
+
+async def _run_gates(
+    conn: aiosqlite.Connection,
+    matches: list[Match],
+    item: IngestedMessage,
+    lock: asyncio.Lock,
+    created_at: str,
+    cutoff: str,
+) -> list[tuple[GateOutcome, Match]]:
+    """Run the accept gate once per niche; return the matches the gate did not store."""
+    not_stored: list[tuple[GateOutcome, Match]] = []
+    for match in first_match_per_niche(matches):
         lead = NewLead(
             lead_id=new_lead_id(),
             niche_id=match.niche_id,
@@ -82,14 +152,22 @@ async def process_message(
             sender_display_name=item.sender_display_name,
             chat_title=item.chat_title,
             message_ts=clock.format_ts(item.message_ts),
-            created_at=clock.format_ts(current),
+            created_at=created_at,
             pattern=match.pattern,
             snippet=match.snippet,
             raw_text=item.text,
         )
-        cutoff = clock.format_ts(current - timedelta(seconds=settings.dedup_window_s))
-        async with lock:
-            outcome = await accept_match(conn, lead, cutoff=cutoff)
+        try:
+            async with lock:
+                outcome = await accept_match(conn, lead, cutoff=cutoff)
+        except Exception:
+            logger.exception(
+                "lead write failed chat_id=%s message_id=%s niche_id=%s",
+                item.chat_id,
+                item.message_id,
+                match.niche_id,
+            )
+            continue
         if outcome == "lead":
             logger.info(
                 "lead inserted lead_id=%s niche_id=%s rule_id=%s rule_type=%s "
@@ -103,13 +181,148 @@ async def process_message(
                 int(item.sender_cached),
             )
         else:
-            logger.info(
-                "match not stored outcome=%s niche_id=%s rule_id=%s chat_id=%s "
-                "message_id=%s sender_cached=%d",
-                outcome,
-                lead.niche_id,
-                lead.rule_id,
-                lead.chat_id,
-                lead.message_id,
-                int(item.sender_cached),
+            not_stored.append((outcome, match))
+    return not_stored
+
+
+async def _audit_suppressed(
+    conn: aiosqlite.Connection,
+    suppressed: list[tuple[GateOutcome, Match]],
+    item: IngestedMessage,
+    lock: asyncio.Lock,
+    created_at: str,
+) -> None:
+    """Write one ``dedup_suppressed`` row per genuinely suppressed niche, best effort."""
+    for outcome, match in suppressed:
+        try:
+            async with lock:
+                if outcome == "dedup":
+                    lead_id = await find_dedup_lead_id(conn, match.niche_id, item.sender_id)
+                else:
+                    lead_id = await find_lead_id_by_message(
+                        conn, item.chat_id, item.message_id, match.niche_id
+                    )
+                await insert_audit(
+                    conn,
+                    created_at=created_at,
+                    event_type="dedup_suppressed",
+                    chat_id=item.chat_id,
+                    message_id=item.message_id,
+                    niche_id=match.niche_id,
+                    rule_id=match.rule_id,
+                    rule_type=match.rule_type,
+                    sender_id=item.sender_id,
+                    lead_id=lead_id,
+                    details=audit.dedup_suppressed_details(),
+                )
+        except Exception:
+            logger.exception(
+                "audit write failed event_type=dedup_suppressed chat_id=%s message_id=%s "
+                "niche_id=%s",
+                item.chat_id,
+                item.message_id,
+                match.niche_id,
             )
+            continue
+        logger.info(
+            "dedup suppressed niche_id=%s sender_id=%s lead_id=%s",
+            match.niche_id,
+            item.sender_id,
+            lead_id,
+        )
+        _log_audit("dedup_suppressed", item.chat_id, item.message_id, match.niche_id)
+
+
+async def _audit_vetoed(
+    conn: aiosqlite.Connection,
+    vetoed: dict[int, Any],
+    item: IngestedMessage,
+    lock: asyncio.Lock,
+    created_at: str,
+) -> None:
+    """Write one ``vetoed`` row per vetoed niche, best effort."""
+    for niche_id, veto in vetoed.items():
+        written = await _insert_audit_best_effort(
+            conn,
+            lock,
+            created_at=created_at,
+            event_type="vetoed",
+            chat_id=item.chat_id,
+            message_id=item.message_id,
+            niche_id=niche_id,
+            rule_id=None,
+            rule_type=None,
+            sender_id=item.sender_id,
+            lead_id=None,
+            details=audit.vetoed(veto.stopword_id, veto.scope),
+        )
+        if written:
+            _log_audit("vetoed", item.chat_id, item.message_id, niche_id)
+
+
+async def _insert_audit_best_effort(
+    conn: aiosqlite.Connection,
+    lock: asyncio.Lock,
+    *,
+    created_at: str,
+    event_type: str,
+    chat_id: int | None,
+    message_id: int | None,
+    niche_id: int | None,
+    rule_id: int | None,
+    rule_type: str | None,
+    sender_id: int | None,
+    lead_id: str | None,
+    details: str | None,
+) -> bool:
+    """Write one audit row under the lock; log and swallow any failure."""
+    try:
+        async with lock:
+            await insert_audit(
+                conn,
+                created_at=created_at,
+                event_type=event_type,
+                chat_id=chat_id,
+                message_id=message_id,
+                niche_id=niche_id,
+                rule_id=rule_id,
+                rule_type=rule_type,
+                sender_id=sender_id,
+                lead_id=lead_id,
+                details=details,
+            )
+    except Exception:
+        logger.exception(
+            "audit write failed event_type=%s chat_id=%s message_id=%s niche_id=%s",
+            event_type,
+            chat_id,
+            message_id,
+            niche_id,
+        )
+        return False
+    return True
+
+
+def _log_audit(
+    event_type: str, chat_id: int | None, message_id: int | None, niche_id: int | None
+) -> None:
+    logger.info(
+        "audit logged event_type=%s chat_id=%s message_id=%s niche_id=%s",
+        event_type,
+        chat_id,
+        message_id,
+        niche_id,
+    )
+
+
+async def _heartbeat(
+    conn: aiosqlite.Connection, item: IngestedMessage, lock: asyncio.Lock, created_at: str
+) -> None:
+    """Advance ``chat_heartbeats`` to the worker receipt time, best effort (D-47, D-59)."""
+    try:
+        async with lock:
+            await upsert_heartbeat(conn, item.chat_id, created_at, item.message_id)
+    except Exception:
+        logger.exception(
+            "heartbeat write failed chat_id=%s message_id=%s", item.chat_id, item.message_id
+        )
