@@ -2,7 +2,7 @@
 name = "shaitan-bot"
 version = "0.1.0"
 description = "Telegram userbot that surfaces potential leads from monitored chats"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
     "aiosqlite>=0.22,<0.23",
     "pydantic-settings>=2.16,<3",

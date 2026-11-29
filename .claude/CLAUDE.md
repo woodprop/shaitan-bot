@@ -18,7 +18,7 @@ decide whether to reach out.
 
 ### Constraints
 
-- **Tech stack**: Python 3.11+ with Telethon or Pyrogram for MTProto (final choice during Phase 1 planning). Google Sheets API via a service account. SQLite for local state. No heavyweight frameworks.
+- **Tech stack**: Python 3.14+ with Telethon or Pyrogram for MTProto (final choice during Phase 1 planning). Google Sheets API via a service account. SQLite for local state. No heavyweight frameworks.
 - **Hosting**: Linux VPS on vdsina.com. Deployment via Docker or systemd — the service must survive reboots.
 - **Legal / ToS**: Userbot must be read-only in monitored chats. No auto-posting, no DMs, no scraping of private user data beyond what the chat exposes.
 - **Budget**: Hobby scale — VPS cost only, no managed services.
@@ -41,7 +41,7 @@ decide whether to reach out.
 | Config/secrets | **pydantic-settings 2.16.x** + root-owned env file loaded by systemd | Typed config, no secrets in repo, no extra secret manager |
 | Logging | **stdlib `logging` to stderr; stdout reserved for structured data (JSON lines)**, both captured by journald | Zero deps; journald captures both streams; stdout stays a pure data channel for downstream consumers |
 | Supervision | **systemd unit** (not Docker) | Single process on a single host; `Restart=always` plus `enable` survives reboots |
-| Runtime | **Python 3.14** (floor 3.11), managed with **uv** | 3.14 is on the bugfix branch; every pinned library supports 3.11+ |
+| Runtime | **Python 3.14** (floor 3.14), managed with **uv** | The stdlib `uuid.uuid7` used for lead ids needs 3.14; 3.14 is also on the bugfix branch |
 
 ## Recommended Stack
 
@@ -49,7 +49,7 @@ decide whether to reach out.
 
 | Technology | Version | Purpose | Why Recommended |
 |------------|---------|---------|-----------------|
-| Python | 3.14.x (floor 3.11) | Runtime | 3.14 is on the bugfix branch per python.org (Oct 2026 releases). 3.13 is security-only now. 3.15 is a week-old release, so avoid it. Telethon's changelog lists Python 3.14 compatibility fixes in v1.42 and v1.43. Floor is 3.11 because aiogram 3.33 and pydantic-settings 2.16 require it. Confidence: MEDIUM |
+| Python | 3.14.x (floor 3.14) | Runtime | 3.14 is on the bugfix branch per python.org (Oct 2026 releases). 3.13 is security-only now. 3.15 is a week-old release, so avoid it. Telethon's changelog lists Python 3.14 compatibility fixes in v1.42 and v1.43. Floor is 3.14 because the stdlib `uuid.uuid7` (DEDUP-03, lead ids) first appears in 3.14. Confidence: MEDIUM |
 | Telethon | 1.46.0 (pin `>=1.46,<2`) | MTProto user client: listens to group updates, reads messages, builds deep links | Pyrogram is archived (see below). Telethon is the most-used maintained MTProto library in Python. It documents the controls this service needs: `flood_sleep_threshold`, `connection_retries`, `retry_delay`, `sequential_updates`, and `catch_up()`. The `<2` pin matters because Telethon v2 is not released and its date is unclear. Confidence: LOW by seam tier, corroborated across two PyPI endpoints |
 | aiogram | 3.33.0 | Admin Telegram bot (Bot API) for keyword, stop-word, chat and niche management | Asyncio-native, so it runs in the same event loop as Telethon with `asyncio.gather`. Routers and FSM handle multi-step dialogs ("add keyword", then "add stop-word", then "pick niche"). Supports Bot API 10.4. Requires Python `<3.16,>=3.11`. Confidence: LOW by seam tier, two fetches agree |
 | SQLite (stdlib `sqlite3`) via aiosqlite | aiosqlite 0.22.1 (requires >=3.9) | Local state: dedup, rule config, chat/niche mapping, Sheets outbox | Single-file, zero-ops, durable across restarts. aiosqlite bridges sqlite3 into asyncio without a thread-pool hand-rolled wrapper. Confidence: LOW by seam tier, single fetch |
@@ -138,7 +138,7 @@ decide whether to reach out.
 
 ## Runtime and Packaging
 
-- **Python 3.14** via `uv python pin`. Fallback 3.13 if any wheel is missing on the target VPS. Confidence MEDIUM. Every pinned library in this stack supports 3.11+, so the floor is safe.
+- **Python 3.14** via `uv python pin`. Python 3.14 is required (`uuid.uuid7` for lead ids); no older interpreter is an alternative. Confidence MEDIUM.
 - **Lockfile.** Commit `uv.lock`. On deploy: `git pull`, `uv sync --frozen`, `systemctl restart shaitan-bot`.
 - **Dependency pins.** `telethon>=1.46,<2`, `aiogram>=3.33,<4`, `gspread>=6.2,<7`, `aiosqlite>=0.22,<0.23`, `pydantic-settings>=2.16,<3`. Let uv resolve the rest.
 
@@ -189,7 +189,7 @@ decide whether to reach out.
 | gspread 6.2.x | >=3.8 | Pure Python |
 | google-auth 2.62.x | >=3.10 | Pulled in by gspread |
 | aiosqlite 0.22.x | >=3.9 | Wraps stdlib sqlite3 |
-| pydantic-settings 2.16.x | >=3.11 | Sets the project floor at 3.11 |
+| pydantic-settings 2.16.x | >=3.11 | Own requirement only; the project floor is 3.14 for `uuid.uuid7` |
 | structlog 26.1.x (optional) | >=3.10 | Only if adopted |
 
 ## Installation
