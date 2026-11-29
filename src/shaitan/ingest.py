@@ -10,11 +10,12 @@ inline in the dispatch loop and any ``await`` would stall every chat. They read 
 Telethon already cached, do one local fsync (the crash spool) and call ``put_nowait``; they
 make no SQLite and no network call and perform no Telegram write (ToS 1.4).
 
-Queue handoff: with a ``queue``, ``on_new_message`` runs the pure hygiene filter. A reject
-becomes one :class:`~shaitan.lead.items.AuditOnly` item, an accept becomes one
+Queue handoff: ``on_new_message`` runs the pure hygiene filter. A reject becomes one
+:class:`~shaitan.lead.items.AuditOnly` item, an accept becomes one
 :class:`~shaitan.lead.items.IngestedMessage`, appended to the crash spool first. The single
 worker task (``shaitan.lead.worker.run_worker``) is the only consumer and the only SQLite
-writer.
+writer. Every ingest path goes through hygiene, the spool and the queue: ``queue`` and
+``max_age_s`` are required, there is no direct-to-stdout path (D-42, D-44).
 """
 
 from __future__ import annotations
@@ -102,8 +103,8 @@ def build_item(event: Any, chat_title: str | None) -> IngestedMessage:
 def make_handler(
     allowlist: Mapping[int, Chat],
     *,
-    queue: asyncio.Queue | None = None,
-    max_age_s: int | None = None,
+    queue: asyncio.Queue,
+    max_age_s: int,
     now: Callable[[], datetime] | None = None,
     spool: Any = None,
     trace: bool = False,
@@ -114,30 +115,16 @@ def make_handler(
     The mapping is consulted on every event and never copied, so a later reload that
     mutates it takes effect without re-registering the handler.
 
-    With a ``queue`` the handler is the hygiene gate (D-33): a rejected message becomes one
+    The handler is the hygiene gate (D-33): a rejected message becomes one
     ``hygiene_filtered`` :class:`AuditOnly` item, an accepted one is appended to ``spool``
-    (when given) and queued as an :class:`IngestedMessage`. ``max_age_s`` is then required.
-    The Phase 1 stdout line is written only when ``trace`` is true and only for accepted
-    messages. Without a ``queue`` the Phase 1 behavior is kept (emit every allowlisted
-    message) until the composition root is rewired.
+    (when given) and queued as an :class:`IngestedMessage`. The Phase 1 stdout line is
+    written only when ``trace`` is true and only for accepted messages.
     """
-    if queue is not None and max_age_s is None:
-        raise ValueError("max_age_s is required when a queue is given")
     clock_now = now if now is not None else clock.now_utc
 
     async def on_new_message(event):
         chat = allowlist.get(event.chat_id)
         if chat is None:
-            return
-        if queue is None:
-            record = build_record(event, chat.title)
-            emit(record, out)
-            logger.info(
-                "message ingested chat_id=%s message_id=%s text_len=%d",
-                record["chat_id"],
-                record["message_id"],
-                len(record["text"]),
-            )
             return
         current = clock_now()
         reason = hygiene.accept(event, current, max_age_s)
@@ -192,8 +179,8 @@ def register_ingest(
     client: Any,
     allowlist: Mapping[int, Chat],
     *,
-    queue: asyncio.Queue | None = None,
-    max_age_s: int | None = None,
+    queue: asyncio.Queue,
+    max_age_s: int,
     now: Callable[[], datetime] | None = None,
     spool: Any = None,
     trace: bool = False,
