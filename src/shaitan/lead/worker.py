@@ -79,6 +79,7 @@ async def run_worker(
     lock: asyncio.Lock,
     *,
     now: Callable[[], datetime] | None = None,
+    spool: Any = None,
 ) -> None:
     """Consume ``queue`` until :data:`WORKER_STOP` is received."""
     clock_now = now if now is not None else clock.now_utc

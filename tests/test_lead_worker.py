@@ -7,6 +7,7 @@ The worker is driven with a real migrated database opened through ``open_writer`
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import sqlite3
@@ -36,6 +37,7 @@ from shaitan.config import StateSettings
 from shaitan.db import DB_FILENAME
 from shaitan.lead import audit, clock, worker
 from shaitan.lead.items import WORKER_STOP, AuditOnly
+from shaitan.lead.spool import Spool
 from shaitan.lead.store import open_writer
 from shaitan.rules.models import Match
 
@@ -849,3 +851,284 @@ async def test_watch_worker_stays_silent_for_a_cancelled_task(caplog):
     assert task.cancelled()
     assert failures == []
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+# --- crash spool: slot release, recovered-age re-check, crash and replay (D-54, D-56) -----
+
+
+def _spooled(item):
+    return dataclasses.replace(item, spooled=True)
+
+
+def _recovered(item):
+    return dataclasses.replace(item, spooled=True, recovered=True)
+
+
+async def _run_spooled(env, engine, spool, *items, now=NOW, conn=None) -> None:
+    queue: asyncio.Queue = asyncio.Queue()
+    for item in items:
+        queue.put_nowait(item)
+    queue.put_nowait(WORKER_STOP)
+    await asyncio.wait_for(
+        worker.run_worker(
+            conn if conn is not None else env.conn,
+            engine,
+            queue,
+            env.settings,
+            env.lock,
+            now=fixed_clock(now),
+            spool=spool,
+        ),
+        timeout=10,
+    )
+
+
+def _spool_size(spool_path) -> int:
+    return spool_path.stat().st_size
+
+
+def _fresh_item(n: int, age_s: int = 30, **overrides):
+    return make_item(
+        text=TEXT,
+        message_id=n,
+        sender_id=1000 + n,
+        message_ts=NOW - timedelta(seconds=age_s),
+        **overrides,
+    )
+
+
+def _open_spool(env) -> Spool:
+    spool = Spool(env.settings.spool_path)
+    assert spool.recover() == []
+    return spool
+
+
+async def test_spool_slot_is_released_once_per_spooled_item_only(env, monkeypatch):
+    engine = await env.engine()
+    spool = _open_spool(env)
+    spooled = _fresh_item(1)
+    spool.append(spooled)
+    calls = []
+    real_done = spool.done
+    monkeypatch.setattr(spool, "done", lambda: (calls.append(1), real_done())[1])
+    audit_item = AuditOnly("edit_seen", CHAT, 5, 111, audit.edit_seen(3))
+
+    await _run_spooled(env, engine, spool, audit_item, _fresh_item(2), _spooled(spooled))
+
+    assert len(calls) == 1
+    assert spool.pending == 0
+    assert _spool_size(env.settings.spool_path) == 0
+    assert len(await env.leads()) == 2
+    spool.close()
+
+
+async def test_spool_handler_simulation_empties_the_file_after_a_drain(env):
+    engine = await env.engine()
+    spool = _open_spool(env)
+    queue_items = []
+    for n in (1, 2, 3):
+        item = _fresh_item(n)
+        spool.append(item)
+        queue_items.append(_spooled(item))
+    assert spool.pending == 3
+
+    await _run_spooled(env, engine, spool, *queue_items)
+
+    assert spool.pending == 0
+    assert _spool_size(env.settings.spool_path) == 0
+    assert len(await env.leads()) == 3
+    spool.close()
+
+
+async def test_spool_done_failure_is_logged_with_ids_and_the_loop_continues(
+    env, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    engine = await env.engine()
+    spool = _open_spool(env)
+    first, second = _fresh_item(1), _fresh_item(2)
+    spool.append(first)
+    spool.append(second)
+
+    def exploding():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(spool, "done", exploding)
+
+    await _run_spooled(env, engine, spool, _spooled(first), _spooled(second))
+
+    assert len(await env.leads()) == 2
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(f"chat_id={CHAT}" in m and "message_id=1" in m for m in errors)
+    assert any(f"chat_id={CHAT}" in m and "message_id=2" in m for m in errors)
+    _assert_no_text(caplog)
+    spool.close()
+
+
+async def test_crash_recovery_makes_one_lead_per_recovered_item_and_empties_the_spool(env):
+    engine = await env.engine()
+    crashed = _open_spool(env)
+    crashed.append(_fresh_item(1))
+    crashed.append(_fresh_item(2))
+    crashed.close()  # the process died before any worker ran
+
+    spool = Spool(env.settings.spool_path)
+    recovered = spool.recover()
+    assert [r.message_id for r in recovered] == [1, 2]
+    assert all(r.spooled and r.recovered for r in recovered)
+    live = _fresh_item(3)
+    fresh = await open_writer(env.path)
+    try:
+        fresh_env = Env(conn=fresh, path=env.path, settings=env.settings, niche_a=env.niche_a)
+        await _run_spooled(fresh_env, engine, spool, *recovered, live)
+        leads = await fresh_env.leads()
+    finally:
+        await fresh.close()
+
+    assert [row[4] for row in leads] == [1, 2, 3]
+    assert spool.pending == 0
+    spool.close()
+    assert _spool_size(env.settings.spool_path) == 0
+    assert Spool(env.settings.spool_path).recover() == []
+
+
+async def test_replay_after_a_crash_before_release_creates_no_second_lead(env):
+    engine = await env.engine()
+    crashed = _open_spool(env)
+    crashed.append(_fresh_item(1))
+    crashed.append(_fresh_item(2))
+    crashed.close()
+
+    first = Spool(env.settings.spool_path)
+    await _run_spooled(env, engine, None, *first.recover())
+    original = await env.leads()
+    assert len(original) == 2
+    first.close()  # the commits happened, the release never did
+
+    replay = Spool(env.settings.spool_path)
+    recovered = replay.recover()
+    assert len(recovered) == 2
+    fresh = await open_writer(env.path)
+    try:
+        fresh_env = Env(conn=fresh, path=env.path, settings=env.settings, niche_a=env.niche_a)
+        await _run_spooled(fresh_env, engine, replay, *recovered)
+        assert await fresh_env.leads() == original
+        rows = await fresh_env.audits("dedup_suppressed")
+    finally:
+        await fresh.close()
+
+    assert sorted(row[7] for row in rows) == sorted(row[5] for row in original)
+    assert replay.pending == 0
+    assert _spool_size(env.settings.spool_path) == 0
+    replay.close()
+
+
+async def test_crash_stale_recovered_item_is_skipped_with_one_audit_row(env):
+    engine = await env.engine()
+    crashed = _open_spool(env)
+    crashed.append(_fresh_item(7, age_s=86_400))
+    crashed.close()
+    spool = Spool(env.settings.spool_path)
+    (stale,) = spool.recover()
+
+    await _run_spooled(env, engine, spool, stale)
+
+    assert await env.leads() == []
+    assert await fetch_all(env.conn, "SELECT 1 FROM seen_senders") == []
+    (row,) = await env.audits()
+    assert row[0] == "hygiene_filtered"
+    assert row[4:7] == (CHAT, 7, 1007)
+    assert row[8] == audit.hygiene_filtered("too_old", 86_400)
+    assert await env.heartbeats() == []
+    assert spool.pending == 0
+    assert _spool_size(env.settings.spool_path) == 0
+    spool.close()
+
+
+async def test_crash_recovered_age_limit_is_strictly_greater_than(env):
+    engine = await env.engine()
+    limit = env.settings.ingest_max_message_age_s
+    on_the_limit = _recovered(_fresh_item(1, age_s=limit))
+    over_the_limit = _recovered(_fresh_item(2, age_s=limit + 1))
+
+    await _run_spooled(env, engine, None, on_the_limit, over_the_limit)
+
+    assert [row[4] for row in await env.leads()] == [1]
+    (row,) = await env.audits("hygiene_filtered")
+    assert row[4:7] == (CHAT, 2, 1002)
+    assert json.loads(row[8]) == {"reason": "too_old", "age_s": limit + 1}
+
+
+async def test_spool_live_item_is_never_age_checked(env):
+    engine = await env.engine()
+    spool = _open_spool(env)
+    stalled = _fresh_item(1, age_s=7200)
+    spool.append(stalled)
+
+    await _run_spooled(env, engine, spool, _spooled(stalled))
+
+    assert [row[4] for row in await env.leads()] == [1]
+    assert await env.audits("hygiene_filtered") == []
+    assert spool.pending == 0
+    assert _spool_size(env.settings.spool_path) == 0
+    spool.close()
+
+
+async def test_spool_failed_item_releases_its_slot(env, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="shaitan")
+    engine = await env.engine()
+    real_niches = engine.niches_for_chat
+    monkeypatch.setattr(
+        engine,
+        "niches_for_chat",
+        lambda chat_id: (env.niche_a,) if chat_id == -555 else real_niches(chat_id),
+    )
+    spool = _open_spool(env)
+    poisoned = _fresh_item(10, chat_id=-555)
+    valid = _fresh_item(11)
+    spool.append(poisoned)
+    spool.append(valid)
+
+    await _run_spooled(env, engine, spool, _spooled(poisoned), _spooled(valid))
+
+    (lead,) = await env.leads()
+    assert lead[4] == 11
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("chat_id=-555" in m and "message_id=10" in m for m in errors)
+    assert spool.pending == 0
+    assert _spool_size(env.settings.spool_path) == 0
+    _assert_no_text(caplog)
+    spool.close()
+
+
+async def test_spool_unspooled_item_does_not_release_another_slot(env):
+    engine = await env.engine()
+    spool = _open_spool(env)
+    waiting = _fresh_item(2)
+    spool.append(waiting)
+
+    queue: asyncio.Queue = asyncio.Queue()
+    queue.put_nowait(_fresh_item(1))
+    queue.put_nowait(WORKER_STOP)
+    queue.put_nowait(_spooled(waiting))
+    await asyncio.wait_for(
+        worker.run_worker(
+            env.conn, engine, queue, env.settings, env.lock, now=fixed_clock(NOW), spool=spool
+        ),
+        timeout=10,
+    )
+
+    assert spool.pending == 1
+    assert _spool_size(env.settings.spool_path) > 0
+
+    queue.put_nowait(WORKER_STOP)
+    await asyncio.wait_for(
+        worker.run_worker(
+            env.conn, engine, queue, env.settings, env.lock, now=fixed_clock(NOW), spool=spool
+        ),
+        timeout=10,
+    )
+
+    assert spool.pending == 0
+    assert _spool_size(env.settings.spool_path) == 0
+    spool.close()
