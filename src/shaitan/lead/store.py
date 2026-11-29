@@ -262,3 +262,10 @@ async def upsert_heartbeat(
         if conn.in_transaction:
             await conn.rollback()
         raise
+
+
+async def purge_raw_text(
+    conn: aiosqlite.Connection, *, now_iso: str, cutoff_iso: str
+) -> int:
+    """Skeleton for the RED step: purges nothing."""
+    return 0
