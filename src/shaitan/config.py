@@ -23,6 +23,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from shaitan.db import DB_FILENAME
 
 LOCK_FILENAME = "shaitan.lock"
+# Crash spool of accepted-but-uncommitted messages (D-54).
+SPOOL_FILENAME = "ingest.spool"
 # Telethon appends ".session" itself, so the session path carries no suffix.
 SESSION_BASENAME = "shaitan"
 
@@ -107,6 +109,10 @@ class StateSettings(BaseSettings):
     @property
     def session_path(self) -> Path:
         return self.state_dir / SESSION_BASENAME
+
+    @property
+    def spool_path(self) -> Path:
+        return self.state_dir / SPOOL_FILENAME
 
 
 class Settings(StateSettings):

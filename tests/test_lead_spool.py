@@ -144,7 +144,7 @@ def fail_ftruncate(real, fd, length):
 
 
 def fail_replace(real, src, dst):
-    raise OSError(errno.EACCES, "Permission denied")
+    raise OSError(errno.EIO, "Input/output error")
 
 
 def opened(path, **kwargs) -> Spool:
@@ -539,7 +539,7 @@ def test_a_failed_compaction_is_logged_retried_and_loses_nothing(path, fake_os, 
 
     (warning,) = spool_log(logging.WARNING)
     assert "OSError" in warning.getMessage()
-    assert "Permission denied" not in warning.getMessage()
+    assert "Input/output" not in warning.getMessage()
     assert "Нужен" not in warning.getMessage()
     assert not os.path.exists(str(path) + ".compact")
     data = path.read_bytes()
