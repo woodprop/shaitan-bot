@@ -152,6 +152,39 @@ MIGRATIONS: tuple[str, ...] = (
         last_message_id INTEGER
     );
     """,
+    # 3 -> 4 (D-84, D-92, D-104): notifier delivery state. The five ``leads`` columns record
+    # how and where a card went out (``tg_maybe_sent`` marks an ambiguous send, D-92);
+    # ``chats.silence_threshold_s`` is the per-chat silence override. The three new tables
+    # carry no foreign keys on purpose, like ``match_audit``: their rows survive a chat
+    # removal and Phase 6 cleans them up.
+    """
+    ALTER TABLE leads ADD COLUMN tg_message_id INTEGER;
+    ALTER TABLE leads ADD COLUMN tg_delivery TEXT
+        CHECK (tg_delivery IS NULL OR tg_delivery IN ('card','summary'));
+    ALTER TABLE leads ADD COLUMN tg_last_error TEXT;
+    ALTER TABLE leads ADD COLUMN tg_failed_at TEXT;
+    ALTER TABLE leads ADD COLUMN tg_maybe_sent INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chats ADD COLUMN silence_threshold_s INTEGER;
+
+    CREATE TABLE chat_message_counts (
+        chat_id  INTEGER NOT NULL,
+        hour_utc TEXT    NOT NULL,
+        messages INTEGER NOT NULL,
+        PRIMARY KEY (chat_id, hour_utc)
+    );
+
+    CREATE TABLE silence_alerts (
+        chat_id          INTEGER PRIMARY KEY,
+        silent_since     TEXT NOT NULL,
+        alerted_at       TEXT NOT NULL,
+        last_reminded_at TEXT NOT NULL
+    );
+
+    CREATE TABLE service_state (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -167,6 +200,7 @@ class Chat:
     title: str | None
     username: str | None
     added_at: str
+    silence_threshold_s: int | None = None
 
 
 @dataclass(frozen=True)
@@ -271,7 +305,7 @@ async def add_chat(
 
 async def list_chats(conn: aiosqlite.Connection) -> list[Chat]:
     async with conn.execute(
-        "SELECT id, title, username, added_at FROM chats ORDER BY id"
+        "SELECT id, title, username, added_at, silence_threshold_s FROM chats ORDER BY id"
     ) as cur:
         rows = await cur.fetchall()
     return [Chat(*row) for row in rows]

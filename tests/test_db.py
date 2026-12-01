@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import sqlite3
 
@@ -14,6 +15,7 @@ from shaitan.db import (
     DB_FILENAME,
     MIGRATIONS,
     SCHEMA_VERSION,
+    Chat,
     SchemaTooNewError,
     add_chat,
     add_niche,
@@ -104,12 +106,13 @@ async def test_chats_table_shape(tmp_path):
     finally:
         await conn.close()
 
-    assert list(cols) == ["id", "title", "username", "added_at"]
+    assert list(cols) == ["id", "title", "username", "added_at", "silence_threshold_s"]
     # row = (cid, name, type, notnull, dflt_value, pk)
     assert cols["id"][2] == "INTEGER" and cols["id"][5] == 1
     assert cols["title"][3] == 0
     assert cols["username"][3] == 0
     assert cols["added_at"][2] == "TEXT" and cols["added_at"][3] == 1
+    assert cols["silence_threshold_s"][2] == "INTEGER" and cols["silence_threshold_s"][3] == 0
 
 
 async def test_add_chat_twice_keeps_original_added_at(tmp_path):
@@ -163,6 +166,9 @@ V3_COLUMNS = {
     ],
     "chat_heartbeats": ["chat_id", "last_message_at", "last_message_id"],
 }  # fmt: skip
+V4_LEAD_COLUMNS = [
+    "tg_message_id", "tg_delivery", "tg_last_error", "tg_failed_at", "tg_maybe_sent",
+]  # fmt: skip
 V3_INDEXES = {
     "idx_leads_outbox_tg": "leads",
     "idx_leads_outbox_sheets": "leads",
@@ -235,6 +241,8 @@ async def v3conn(tmp_path):
 async def test_v3_tables_have_the_d35_columns_in_order(v3conn):
     conn, _ = v3conn
     for table, expected in V3_COLUMNS.items():
+        if table == "leads":  # the v4 migration appends its columns after the v3 ones
+            expected = [*expected, *V4_LEAD_COLUMNS]
         info = await _rows(conn, f"PRAGMA table_info({table})")
         assert [row[1] for row in info] == expected, table
 
@@ -475,3 +483,148 @@ async def test_v3_failing_script_rolls_back_and_leaves_version_2(tmp_path, monke
     finally:
         raw.close()
     assert not (set(V3_COLUMNS) & names)
+
+
+# --- migration v4: notifier delivery state (D-84, D-92, D-104) -------------------------
+
+V4_TABLE_COLUMNS = {
+    "chat_message_counts": ["chat_id", "hour_utc", "messages"],
+    "silence_alerts": ["chat_id", "silent_since", "alerted_at", "last_reminded_at"],
+    "service_state": ["key", "value"],
+}
+LEAD_C = "01938e6a-0000-7000-8000-00000000000c"
+
+
+def test_v4_schema_version_matches_the_migration_count():
+    assert SCHEMA_VERSION == len(MIGRATIONS) == 4
+
+
+async def test_v4_user_version_is_4_after_migration(v3conn):
+    conn, _ = v3conn
+    assert await _scalar(conn, "PRAGMA user_version") == 4
+
+
+async def test_v4_new_tables_have_the_d84_columns_and_no_foreign_keys(v3conn):
+    conn, _ = v3conn
+    for table, expected in V4_TABLE_COLUMNS.items():
+        info = await _rows(conn, f"PRAGMA table_info({table})")
+        assert [row[1] for row in info] == expected, table
+        assert await _rows(conn, f"PRAGMA foreign_key_list({table})") == [], table
+
+
+async def test_v4_tg_delivery_accepts_card_summary_and_null_and_refuses_other_values(v3conn):
+    conn, niche_id = v3conn
+    for index, value in enumerate(("card", "summary", None)):
+        lead_id = f"01938e6a-0000-7000-8000-0000000001{index:02d}"
+        await _insert_lead(
+            conn, niche_id, lead_id=lead_id, message_id=10 + index, tg_delivery=value
+        )
+    await conn.commit()
+    assert await _rows(conn, "SELECT tg_delivery FROM leads ORDER BY message_id") == [
+        ("card",),
+        ("summary",),
+        (None,),
+    ]
+
+    with pytest.raises(sqlite3.IntegrityError):
+        await _insert_lead(conn, niche_id, lead_id=LEAD_C, message_id=99, tg_delivery="bogus")
+    await conn.rollback()
+
+
+async def test_v4_tg_maybe_sent_is_not_null_and_defaults_to_zero(v3conn):
+    conn, niche_id = v3conn
+    info = await _rows(conn, "PRAGMA table_info(leads)")
+    column = next(row for row in info if row[1] == "tg_maybe_sent")
+    assert column[2] == "INTEGER" and column[3] == 1 and column[4] == "0"
+
+    await _insert_lead(conn, niche_id)
+    await conn.commit()
+    assert await _rows(conn, "SELECT tg_maybe_sent, tg_message_id FROM leads") == [(0, None)]
+
+
+def _build_v3_file(path) -> None:
+    raw = sqlite3.connect(path)
+    try:
+        for script in MIGRATIONS[:3]:
+            raw.executescript(script)
+        raw.execute("PRAGMA user_version = 3")
+        raw.execute(
+            "INSERT INTO chats (id, title, username, added_at) VALUES (?, ?, ?, ?)",
+            (-1001, "Old", "old", TS),
+        )
+        raw.execute("INSERT INTO niches (name, created_at) VALUES (?, ?)", ("repair", TS))
+        raw.execute(
+            "INSERT INTO leads (lead_id, niche_id, rule_id, rule_type, chat_id, message_id, "
+            "sender_id, sender_display_name, chat_title, message_ts, created_at, pattern, "
+            "snippet, raw_text) VALUES (?, 1, 1, 'keyword', -1001, 1, 111, 'Ann', 'Old', ?, ?, "
+            "'ремонт', 'ремонт', 'Ремонт')",
+            (LEAD_A, TS, TS),
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+
+async def test_v4_upgrade_from_version_3_keeps_the_lead_row_and_gains_the_columns(tmp_path):
+    path = tmp_path / DB_FILENAME
+    _build_v3_file(path)
+
+    conn = await open_db(path)
+    try:
+        assert await _scalar(conn, "PRAGMA user_version") == SCHEMA_VERSION
+        assert await _rows(
+            conn,
+            "SELECT lead_id, tg_message_id, tg_delivery, tg_last_error, tg_failed_at, "
+            "tg_maybe_sent FROM leads",
+        ) == [(LEAD_A, None, None, None, None, 0)]
+        assert await _rows(conn, "SELECT id, silence_threshold_s FROM chats") == [(-1001, None)]
+        table_rows = await _rows(conn, "SELECT name FROM sqlite_master WHERE type = 'table'")
+        assert set(V4_TABLE_COLUMNS) <= {name for (name,) in table_rows}
+        assert await migrate(conn) == SCHEMA_VERSION  # re-running is a no-op
+    finally:
+        await conn.close()
+
+
+async def test_v4_failing_script_rolls_back_and_leaves_version_3(tmp_path, monkeypatch):
+    path = tmp_path / DB_FILENAME
+    _build_v3_file(path)
+    broken = (*MIGRATIONS[:3], MIGRATIONS[3] + "\nTHIS IS NOT SQL;\n")
+    monkeypatch.setattr(shaitan.db, "MIGRATIONS", broken)
+
+    async with aiosqlite.connect(path) as bare:
+        with pytest.raises(sqlite3.OperationalError):
+            await migrate(bare)
+
+    raw = sqlite3.connect(path)
+    try:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 3
+        names = {r[0] for r in raw.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        lead_columns = [r[1] for r in raw.execute("PRAGMA table_info(leads)")]
+        chat_columns = [r[1] for r in raw.execute("PRAGMA table_info(chats)")]
+    finally:
+        raw.close()
+    assert not (set(V4_TABLE_COLUMNS) & names)
+    assert lead_columns == V3_COLUMNS["leads"]
+    assert "silence_threshold_s" not in chat_columns
+
+
+def test_v4_chat_carries_silence_threshold_s_as_its_last_field_defaulting_to_none():
+    names = [f.name for f in dataclasses.fields(Chat)]
+    assert names[-1] == "silence_threshold_s"
+    assert Chat(id=1, title=None, username=None, added_at="x").silence_threshold_s is None
+
+
+async def test_v4_add_chat_re_add_keeps_a_previously_set_silence_threshold(tmp_path):
+    conn = await open_db(tmp_path / DB_FILENAME)
+    try:
+        await add_chat(conn, -1001, "Old", "old")
+        assert (await list_chats(conn))[0].silence_threshold_s is None
+        await conn.execute("UPDATE chats SET silence_threshold_s = 900 WHERE id = -1001")
+        await conn.commit()
+
+        await add_chat(conn, -1001, "New", None)
+        chats = await list_chats(conn)
+    finally:
+        await conn.close()
+
+    assert [(c.title, c.silence_threshold_s) for c in chats] == [("New", 900)]
