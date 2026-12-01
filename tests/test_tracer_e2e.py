@@ -50,7 +50,7 @@ async def test_allowlisted_messages_become_json_lines(
             assert (await cur.fetchone())[0] == SCHEMA_VERSION
         async with conn.execute("PRAGMA table_info(chats)") as cur:
             columns = [row[1] for row in await cur.fetchall()]
-        assert columns == ["id", "title", "username", "added_at"]
+        assert columns == ["id", "title", "username", "added_at", "silence_threshold_s"]
         assert await migrate(conn) == SCHEMA_VERSION
         async with conn.execute("PRAGMA user_version") as cur:
             assert (await cur.fetchone())[0] == SCHEMA_VERSION
