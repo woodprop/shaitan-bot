@@ -4,9 +4,11 @@ version = "0.1.0"
 description = "Telegram userbot that surfaces potential leads from monitored chats"
 requires-python = ">=3.14"
 dependencies = [
+    "aiogram>=3.33,<4",
     "aiosqlite>=0.22,<0.23",
     "pydantic-settings>=2.16,<3",
     "telethon>=1.46,<2",
+    "tzdata>=2024.1",
 ]
 
 [build-system]
