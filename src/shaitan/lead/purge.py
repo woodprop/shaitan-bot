@@ -7,6 +7,10 @@ immediately so a service that was down longer than one interval catches up at on
 A failing sweep is logged (exception type and traceback frames, never a value) and retried at
 the next interval, because a dead purge loop would silently stop the retention promise.
 Cancellation is never caught. Logs carry a row count only, never text (D-44, D-53).
+
+The same sweep deletes hourly ``chat_message_counts`` rows older than
+:data:`CHAT_MESSAGE_COUNTS_RETENTION_DAYS`; a failing prune is logged by exception class and
+never hides the raw-text result (D-80).
 """
 
 from __future__ import annotations
@@ -23,9 +27,12 @@ import aiosqlite
 
 from shaitan.lead import clock
 from shaitan.lead.clock import format_ts
-from shaitan.lead.store import purge_raw_text
+from shaitan.lead.store import prune_chat_message_counts, purge_raw_text
 
 logger = logging.getLogger("shaitan.lead.purge")
+
+# Hourly per-chat message counts are kept this long, then pruned by the same sweep (D-80).
+CHAT_MESSAGE_COUNTS_RETENTION_DAYS = 35
 
 
 async def purge_once(
@@ -42,6 +49,11 @@ async def purge_once(
         purged = await purge_raw_text(
             conn, now_iso=format_ts(now_dt), cutoff_iso=format_ts(cutoff)
         )
+        counts_cutoff = now_dt - timedelta(days=CHAT_MESSAGE_COUNTS_RETENTION_DAYS)
+        try:
+            await prune_chat_message_counts(conn, cutoff_hour=format_ts(counts_cutoff)[:13])
+        except Exception as exc:  # noqa: BLE001 - a prune fault must not hide the purge result
+            logger.error("chat message counts prune failed exc_type=%s", type(exc).__name__)
     logger.info("raw text purged rows=%d", purged)
     return purged
 

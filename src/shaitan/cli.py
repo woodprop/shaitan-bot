@@ -2,6 +2,7 @@
 
     python -m shaitan.cli chats add <chat> [--title TITLE] [--username USERNAME]
     python -m shaitan.cli chats list
+    python -m shaitan.cli chats silence <chat> <seconds|off|default>
     python -m shaitan.cli niches add <name>
     python -m shaitan.cli niches list
     python -m shaitan.cli keywords add <niche> <pattern>
@@ -61,6 +62,7 @@ from shaitan.db import (
     remove_keyword,
     remove_regex,
     remove_stopword,
+    set_chat_silence,
     unmap_chat_niche,
 )
 from shaitan.rules.grammar import (
@@ -178,6 +180,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "list", help="print the allowlist, one tab-separated row per chat"
     )
     listing.set_defaults(handler=_cmd_chats_list)
+
+    silence = actions.add_parser(
+        "silence", help="set how long a chat may stay silent before an alert (D-98)"
+    )
+    silence.add_argument("chat", help="marked chat id (-100...) or t.me/c/<id>/... link")
+    silence.add_argument(
+        "value", help="seconds from 60 to 31536000, off (never alert), or default"
+    )
+    silence.set_defaults(handler=_cmd_chats_silence)
 
     niches = groups.add_parser("niches", help="niches (lead categories) and chat mappings")
     actions = niches.add_subparsers(dest="action", required=True)
@@ -386,6 +397,51 @@ def _cmd_chats_list(args: argparse.Namespace) -> int:
     settings = _load_settings()
     for line in asyncio.run(_chats_list(settings)):
         print(line)
+    return 0
+
+
+_SILENCE_MIN_S = 60
+_SILENCE_MAX_S = 31_536_000
+_SILENCE_HINT = (
+    f"silence threshold must be a whole number of seconds from {_SILENCE_MIN_S} to "
+    f"{_SILENCE_MAX_S}, 'off' or 'default'"
+)
+
+
+def _parse_silence_value(raw: str) -> int | None:
+    """Parse the ``chats silence`` value: seconds, ``off`` (0) or ``default`` (``None``)."""
+    text = raw.strip().lower()
+    if text == "off":
+        return 0
+    if text == "default":
+        return None
+    if not _DIGITS_RE.fullmatch(text):
+        raise _CliError(_SILENCE_HINT)
+    seconds = int(text)
+    if seconds == 0:
+        raise _CliError("a threshold of 0 is not allowed; use 'off' to disable alerts", _SILENCE_HINT)
+    if not _SILENCE_MIN_S <= seconds <= _SILENCE_MAX_S:
+        raise _CliError(_SILENCE_HINT)
+    return seconds
+
+
+def _cmd_chats_silence(args: argparse.Namespace) -> int:
+    settings = _load_settings()
+    try:
+        chat_id = normalize_chat_id(args.chat)
+    except ChatIdError as exc:
+        raise _CliError(str(exc)) from None
+    threshold = _parse_silence_value(args.value)
+
+    async def work(conn: aiosqlite.Connection) -> bool:
+        return await set_chat_silence(conn, chat_id, threshold)
+
+    if not _with_db(settings, work):
+        raise _CliError(
+            f"chat {chat_id} is not in the allowlist; run `chats add {chat_id}` first"
+        )
+    shown = "default" if threshold is None else "off" if threshold == 0 else str(threshold)
+    print(f"silence chat id={chat_id} threshold={shown}")
     return 0
 
 

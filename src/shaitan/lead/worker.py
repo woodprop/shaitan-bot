@@ -6,7 +6,9 @@ first match of every niche through the atomic accept gate, then writes the audit
 the chat heartbeat, all under the one shared write lock (D-53).
 
 ``AuditOnly`` items (hygiene rejects, edits, deletes) become ``match_audit`` rows and never
-touch ``leads`` or the rule engine (INGEST-04). Broken regexes are audited once per ruleset
+touch ``leads`` or the rule engine (INGEST-04). A hygiene reject other than ``own`` also
+advances the chat heartbeat and the hourly count first, because a chat that only posts photos
+or forwards is alive (:func:`liveness_stamp`, D-109). Broken regexes are audited once per ruleset
 load (D-51). :func:`watch_worker` gives the composition root a done-callback for a dead task.
 
 Crash spool (D-54): the worker releases the slot of every spooled item once it is processed
@@ -22,6 +24,7 @@ snippets or raw text (D-44).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import traceback
 from collections.abc import Callable
@@ -111,6 +114,7 @@ async def run_worker(
             if isinstance(item, IngestedMessage):
                 await process_message(conn, engine, item, settings, lock, state, clock_now)
             elif isinstance(item, AuditOnly):
+                await liveness_stamp(conn, item, lock, clock_now)
                 await process_audit(conn, item, lock, clock_now)
             else:
                 logger.warning("unknown queue item type=%s", type(item).__name__)
@@ -247,7 +251,7 @@ async def process_message(
         logger.exception(
             "message processing failed chat_id=%s message_id=%s", item.chat_id, item.message_id
         )
-    await _heartbeat(conn, item, lock, created_at)
+    await _heartbeat(conn, item.chat_id, item.message_id, lock, created_at)
 
 
 async def _skip_stale_recovered(
@@ -257,7 +261,8 @@ async def _skip_stale_recovered(
 
     Only items rebuilt from the crash spool get this second look (INGEST-06, D-56): live items
     were age-filtered by the handler and queue lag must never discard an acknowledged lead.
-    The skip creates no lead and no heartbeat (a hygiene reject never bumps it, D-33).
+    The skip creates no lead and no heartbeat: a spool replay is pre-downtime traffic, not a
+    live arrival, so unlike a live hygiene reject (D-109) it stays out of the silence signal.
     """
     age_s = hygiene.age_seconds(item.message_ts, started)
     skipped = AuditOnly(
@@ -505,13 +510,55 @@ def _log_audit(
 
 
 async def _heartbeat(
-    conn: aiosqlite.Connection, item: IngestedMessage, lock: asyncio.Lock, created_at: str
+    conn: aiosqlite.Connection,
+    chat_id: int,
+    message_id: int | None,
+    lock: asyncio.Lock,
+    created_at: str,
 ) -> None:
-    """Advance ``chat_heartbeats`` to the worker receipt time, best effort (D-47, D-59)."""
+    """Advance ``chat_heartbeats`` and the hourly count to the worker receipt time, best effort.
+
+    Both rows commit in one transaction (D-47, D-59, D-80). The hour key is the first 13
+    characters of the fixed-width receipt stamp (D-99).
+    """
     try:
         async with lock:
-            await upsert_heartbeat(conn, item.chat_id, created_at, item.message_id)
+            await upsert_heartbeat(
+                conn, chat_id, created_at, message_id, count_hour=created_at[:13]
+            )
     except Exception:
         logger.exception(
-            "heartbeat write failed chat_id=%s message_id=%s", item.chat_id, item.message_id
+            "heartbeat write failed chat_id=%s message_id=%s", chat_id, message_id
         )
+
+
+def _reject_reason(details: str) -> str | None:
+    """Return the ``reason`` of a ``hygiene_filtered`` details JSON, or ``None`` if unreadable."""
+    try:
+        reason = json.loads(details).get("reason")
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return reason if isinstance(reason, str) else None
+
+
+async def liveness_stamp(
+    conn: aiosqlite.Connection,
+    item: AuditOnly,
+    lock: asyncio.Lock,
+    now: Callable[[], datetime],
+) -> None:
+    """Advance the heartbeat and hourly count for a live hygiene reject that is not ``own`` (D-109).
+
+    Every non-own message from an allowlisted chat that reaches ingest is chat activity, so a
+    chat that only posts media, stickers or forwards is never reported silent. The NewMessage
+    handler already forwards each reject as a ``hygiene_filtered`` item without I/O (D-48);
+    this stamps it in the worker with the same best-effort rules as an accepted message. It
+    writes no audit row and never raises. Own messages, edits, deletes, items without a chat
+    and items whose ``details`` carry no readable reason stamp nothing.
+    """
+    if item.event_type != "hygiene_filtered" or item.chat_id is None:
+        return
+    reason = _reject_reason(item.details)
+    if reason is None or reason == Reason.own:
+        return
+    await _heartbeat(conn, item.chat_id, item.message_id, lock, clock.format_ts(now()))
