@@ -18,14 +18,19 @@ from typing import Any
 
 import pytest
 from lead_support import fetch_all, make_item, seed_basic
+from notify_support import FakeSender
 from telethon import events
 
 import shaitan.main as main_module
+import shaitan.notify.outbox as outbox_module
+import shaitan.notify.telegram as telegram_module
 import shaitan.session as session_module
 from shaitan.db import add_chat, open_db
 from shaitan.ingest import emit
 from shaitan.lead.spool import Spool
 from shaitan.main import EXIT_NOT_AUTHORIZED, EXIT_OK, run_service
+from shaitan.notify.alerts import render_startup_notice
+from shaitan.notify.errors import DestinationError
 from shaitan.session import acquire_lock, session_file
 
 ALLOWED_CHAT = -1001234567890
@@ -172,6 +177,29 @@ def _factory(client):
     return factory
 
 
+def _sender_factory(sender=None):
+    """A sender factory that never builds a real Bot API session (D-102).
+
+    Without an argument every call returns a fresh ``FakeSender``.
+    """
+
+    def factory(settings):
+        return sender if sender is not None else FakeSender()
+
+    return factory
+
+
+async def _run(settings, client, sender=None, **kwargs):
+    """``run_service`` with both factories injected and no signal handlers."""
+    kwargs.setdefault("install_signal_handlers", False)
+    return await run_service(
+        settings,
+        client_factory=_factory(client),
+        sender_factory=_sender_factory(sender),
+        **kwargs,
+    )
+
+
 def _event(make_event, chat_id: int, message_id: int, text: str, **kwargs: Any):
     """A fresh event: dated now, so the age filter lets it through."""
     kwargs.setdefault("date", datetime.now(UTC))
@@ -229,15 +257,16 @@ async def test_authorized_run_commits_leads_and_a_heartbeat_with_quiet_stdout(
     client = FakeClient(events=events_)
 
     code = await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
+    # Delivery now races the shutdown, so tg_notified_at is not asserted here.
     leads = await _query(
         settings,
-        "SELECT message_id, tg_notified_at, sheets_appended_at FROM leads ORDER BY message_id",
+        "SELECT message_id, sheets_appended_at FROM leads ORDER BY message_id",
     )
-    assert leads == [(1, None, None), (2, None, None)]
+    assert leads == [(1, None), (2, None)]
     heartbeats = await _query(settings, "SELECT chat_id FROM chat_heartbeats")
     assert heartbeats == [(ALLOWED_CHAT,)]
     assert capsys.readouterr().out == ""
@@ -247,6 +276,7 @@ async def test_authorized_run_commits_leads_and_a_heartbeat_with_quiet_stdout(
         "add_event_handler",
         "add_event_handler",
         "add_event_handler",
+        "add_event_handler",  # the watchdog's Raw stamp
         "run_until_disconnected",
         "disconnect",
     ]
@@ -263,7 +293,7 @@ async def test_debug_level_prints_accepted_messages_in_order(
     client = FakeClient(events=events_)
 
     code = await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
@@ -290,7 +320,7 @@ async def test_cyrillic_text_round_trips_under_debug(settings_factory, make_even
     client = FakeClient(events=[_event(make_event, ALLOWED_CHAT, 1, text)])
 
     await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     out = capsys.readouterr().out
@@ -323,7 +353,7 @@ async def test_hygiene_rejects_leave_audit_rows_and_edit_delete_are_audited(
     )
 
     code = await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
@@ -346,12 +376,15 @@ async def test_worker_and_purge_tasks_exist_before_the_client_connects(settings_
     client.on_connect = probe
 
     code = await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
     assert "run_worker" in names
     assert "run_purge" in names
+    assert "run_notifier" in names
+    assert "run_silence_monitor" in names
+    assert "run_digest" in names
 
 
 async def test_dead_worker_disconnects_the_client_and_exits_5(settings_factory, monkeypatch):
@@ -366,7 +399,7 @@ async def test_dead_worker_disconnects_the_client_and_exits_5(settings_factory, 
 
     code = await asyncio.wait_for(
         run_service(
-            settings, client_factory=_factory(client), install_signal_handlers=False
+            settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
         ),
         timeout=20,
     )
@@ -387,7 +420,7 @@ async def test_unauthorized_session_still_returns_4_with_a_healthy_worker(
     before = set(asyncio.all_tasks())
 
     code = await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     assert code == EXIT_NOT_AUTHORIZED
@@ -413,7 +446,7 @@ async def test_recovered_spool_item_becomes_one_lead_and_the_spool_ends_empty(
     assert settings.spool_path.stat().st_size > 0
 
     code = await run_service(
-        settings, client_factory=_factory(FakeClient()), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(FakeClient()), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
@@ -436,7 +469,7 @@ async def test_recovered_spool_item_older_than_the_limit_creates_no_lead(setting
     spool.close()
 
     code = await run_service(
-        settings, client_factory=_factory(FakeClient()), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(FakeClient()), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
@@ -456,7 +489,7 @@ async def test_unauthorized_exits_4_without_handler(settings_factory, caplog, ca
     caplog.set_level(logging.INFO, logger="shaitan")
 
     code = await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     assert code == EXIT_NOT_AUTHORIZED == 4
@@ -522,7 +555,7 @@ async def test_empty_allowlist_warns_but_runs(
     caplog.set_level(logging.INFO, logger="shaitan")
 
     code = await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
@@ -544,7 +577,7 @@ async def test_ready_log_carries_count_not_text(
     caplog.set_level(logging.INFO, logger="shaitan")
 
     await run_service(
-        settings, client_factory=_factory(client), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
     )
 
     assert "service ready chats=1" in caplog.text
@@ -575,7 +608,7 @@ async def test_client_disconnected_and_pipeline_stopped_when_run_raises(
     before = set(asyncio.all_tasks())
     with pytest.raises(RuntimeError, match="boom"):
         await run_service(
-            settings, client_factory=_factory(client), install_signal_handlers=False
+            settings, sender_factory=_sender_factory(), client_factory=_factory(client), install_signal_handlers=False
         )
     assert client.calls[-1] == "disconnect"
     assert state == {"worker_returned": True}
@@ -632,7 +665,7 @@ async def test_startup_failure_raises_the_original_error_and_cleans_up(
     before = set(asyncio.all_tasks())
 
     with pytest.raises(expected) as excinfo:
-        await run_service(settings, client_factory=factory, install_signal_handlers=False)
+        await run_service(settings, sender_factory=_sender_factory(), client_factory=factory, install_signal_handlers=False)
 
     assert type(excinfo.value) is expected
     assert not isinstance(excinfo.value, NameError | UnboundLocalError)
@@ -664,7 +697,7 @@ async def test_drain_step_failure_never_masks_the_original_error(
 
     with pytest.raises(RuntimeError, match="original"):
         await run_service(
-            settings, client_factory=_factory(Boom()), install_signal_handlers=False
+            settings, sender_factory=_sender_factory(), client_factory=_factory(Boom()), install_signal_handlers=False
         )
 
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
@@ -692,7 +725,7 @@ async def test_purge_task_is_cancelled_during_shutdown(settings_factory, monkeyp
     before = set(asyncio.all_tasks())
 
     code = await run_service(
-        settings, client_factory=_factory(LingeringClient()), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(LingeringClient()), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
@@ -741,7 +774,7 @@ async def test_unauthorized_path_creates_session_file_owner_only(settings_factor
         return client
 
     code = await run_service(
-        settings, client_factory=factory, install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=factory, install_signal_handlers=False
     )
 
     assert code == EXIT_NOT_AUTHORIZED
@@ -759,7 +792,7 @@ async def test_preexisting_loose_session_file_is_repaired(settings_factory):
     os.chmod(session, 0o644)
 
     code = await run_service(
-        settings, client_factory=_factory(FakeClient()), install_signal_handlers=False
+        settings, sender_factory=_sender_factory(), client_factory=_factory(FakeClient()), install_signal_handlers=False
     )
 
     assert code == EXIT_OK
@@ -772,7 +805,7 @@ async def test_sigterm_disconnects_and_returns_zero(settings_factory):
     client = WaitingClient(on_running=lambda: os.kill(os.getpid(), signal.SIGTERM))
 
     code = await asyncio.wait_for(
-        run_service(settings, client_factory=_factory(client)), timeout=20
+        run_service(settings, sender_factory=_sender_factory(), client_factory=_factory(client)), timeout=20
     )
 
     assert code == EXIT_OK
@@ -791,7 +824,7 @@ async def test_signal_handler_registration_failure_is_tolerated(
 
     monkeypatch.setattr(loop, "add_signal_handler", unsupported)
 
-    code = await run_service(settings, client_factory=_factory(FakeClient()))
+    code = await run_service(settings, sender_factory=_sender_factory(), client_factory=_factory(FakeClient()))
     assert code == EXIT_OK
 
 
@@ -841,3 +874,549 @@ async def test_request_stop_handles_future_returning_disconnect(monkeypatch):
     # actually registered.
     monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: None)
     remove()
+
+
+# --- the generalized fatal-task watch and the ordered drain (D-97) -----------------------
+
+
+class _DisconnectCounter:
+    """The smallest client the fatal watch needs: counts disconnect calls."""
+
+    def __init__(self) -> None:
+        self.disconnect_calls = 0
+
+    async def disconnect(self) -> None:
+        self.disconnect_calls += 1
+
+
+async def _settle() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_first_fatal_reason_wins():
+    watch = main_module._FatalWatch()
+    client = _DisconnectCounter()
+    first = RuntimeError("first")
+
+    watch.report(client, main_module.EXIT_WORKER_FAILED, first)
+    watch.report(client, main_module.EXIT_DEAF, ValueError("second"))
+    await _settle()
+
+    assert watch.exit_code == main_module.EXIT_WORKER_FAILED
+    assert watch.failure is first
+    assert client.disconnect_calls == 1
+
+
+async def test_watch_loop_reports_exit_5_for_an_exception_and_for_an_unexpected_return(
+    caplog,
+):
+    caplog.set_level(logging.INFO, logger="shaitan")
+
+    async def raises() -> None:
+        raise RuntimeError("secret-detail")
+
+    async def returns() -> None:
+        return None
+
+    for name, body in (("notifier", raises), ("digest", returns)):
+        watch = main_module._FatalWatch()
+        client = _DisconnectCounter()
+        task = asyncio.create_task(body())
+        watch.watch_loop(task, client, name)
+        await _settle()
+
+        assert watch.exit_code == main_module.EXIT_WORKER_FAILED == 5, name
+        assert client.disconnect_calls == 1, name
+
+    assert "task failed name=notifier exc_type=RuntimeError" in caplog.text
+    assert "task ended unexpectedly name=digest" in caplog.text
+    assert "secret-detail" not in caplog.text
+
+
+async def test_watch_loop_ignores_cancellation_and_a_return_while_draining():
+    watch = main_module._FatalWatch()
+    client = _DisconnectCounter()
+
+    sleeper = asyncio.create_task(asyncio.sleep(3600))
+    watch.watch_loop(sleeper, client, "silence")
+    sleeper.cancel()
+    await _settle()
+
+    async def returns() -> None:
+        return None
+
+    watch.draining = True
+    finisher = asyncio.create_task(returns())
+    watch.watch_loop(finisher, client, "digest")
+    await _settle()
+
+    assert watch.exit_code is None
+    assert watch.failure is None
+    assert client.disconnect_calls == 0
+
+
+async def test_deaf_callback_reports_exit_6_and_disconnects_the_client():
+    watch = main_module._FatalWatch()
+    client = _DisconnectCounter()
+
+    watch.deaf_callback(client)()
+    await _settle()
+
+    assert watch.exit_code == main_module.EXIT_DEAF == 6
+    assert isinstance(watch.failure, RuntimeError)
+    assert client.disconnect_calls == 1
+
+
+async def test_drain_closes_the_sender_last_even_when_an_earlier_step_fails(
+    settings_factory, caplog
+):
+    settings = settings_factory()
+    caplog.set_level(logging.INFO, logger="shaitan")
+    conn = await main_module.open_writer(settings.db_path)
+    seen: dict[str, Any] = {}
+
+    class BrokenSpool:
+        def close(self) -> None:
+            raise OSError("secret-spool-detail")
+
+    class RecordingSender:
+        async def aclose(self) -> None:
+            try:
+                await conn.execute("SELECT 1")
+            except ValueError:
+                seen["connection_closed_first"] = True
+            else:
+                seen["connection_closed_first"] = False
+
+    pipe = main_module._Pipeline(spool=BrokenSpool(), sender=RecordingSender())
+
+    await main_module._drain(pipe, conn)
+
+    assert seen == {"connection_closed_first": True}
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["shutdown step failed step=spool exc_type=OSError"]
+    assert "secret-spool-detail" not in caplog.text
+
+
+async def test_drain_skips_every_step_whose_resource_is_none(settings_factory, caplog):
+    settings = settings_factory()
+    caplog.set_level(logging.INFO, logger="shaitan")
+    conn = await main_module.open_writer(settings.db_path)
+    pipe = main_module._Pipeline()
+
+    await main_module._drain(pipe, conn)
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    await _assert_closed(conn)
+
+
+# --- the Phase 4 composition: sender, notifier, silence, digest, watchdog (D-86, D-94) ----
+
+CARD_MARK = "🎯"  # the lead card header; the startup notice starts with 🟢 instead
+STARTUP_MARK = "🟢"
+ADMIN_CHAT = -1005550000001
+
+
+class UntilClient(FakeClient):
+    """Dispatches its events, then keeps the service up until ``until()`` holds.
+
+    Bounded: ``timed_out`` is set instead of hanging when the condition never becomes true.
+    """
+
+    def __init__(self, until, *, timeout: float = 15.0, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._until = until
+        self._timeout = timeout
+        self.timed_out = False
+
+    async def run_until_disconnected(self) -> None:
+        await super().run_until_disconnected()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout
+        while not self._until():
+            if loop.time() > deadline:
+                self.timed_out = True
+                return
+            await asyncio.sleep(0.01)
+
+
+def _cards(sender: FakeSender) -> list[Any]:
+    return [call for call in sender.calls if CARD_MARK in call.text]
+
+
+def _startup_notices(sender: FakeSender) -> list[Any]:
+    return [call for call in sender.calls if STARTUP_MARK in call.text]
+
+
+def test_sender_factory_defaults_to_make_sender():
+    default = inspect.signature(run_service).parameters["sender_factory"].default
+    assert default is telegram_module.make_sender
+
+
+async def test_authorized_run_delivers_a_lead_end_to_end_through_the_sender(
+    settings_factory, make_event
+):
+    settings = settings_factory()
+    await _seed_rules(settings)
+    sender = FakeSender()
+    client = UntilClient(
+        lambda: bool(_cards(sender)),
+        events=[_event(make_event, ALLOWED_CHAT, 1, "Нужен ремонт квартиры", sender_id=111)],
+    )
+
+    code = await asyncio.wait_for(_run(settings, client, sender), timeout=30)
+
+    assert code == EXIT_OK
+    assert not client.timed_out
+    (card,) = _cards(sender)
+    assert card.chat_id == settings.notify_leads_chat_id
+    assert "Нужен ремонт квартиры" in card.text
+    (row,) = await _query(settings, "SELECT message_id, tg_notified_at FROM leads")
+    assert row[0] == 1
+    assert row[1] is not None  # the row is marked delivered
+    assert sender.closed
+
+
+async def test_startup_notice_reaches_the_admin_chat_with_counts(settings_factory):
+    settings = settings_factory(notify_admin_chat_id=ADMIN_CHAT)
+    await _seed_rules(settings)
+    sender = FakeSender()
+    client = UntilClient(lambda: bool(_startup_notices(sender)))
+
+    code = await asyncio.wait_for(_run(settings, client, sender), timeout=30)
+
+    assert code == EXIT_OK
+    assert not client.timed_out
+    (notice,) = _startup_notices(sender)
+    assert notice.chat_id == ADMIN_CHAT
+    assert notice.text == render_startup_notice(1, 0)
+
+
+class _Unreachable:
+    """A factory that fails the test if the service ever calls it."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, settings):
+        self.calls += 1
+        raise AssertionError("the service must not get this far")
+
+
+async def _seed_titled_chat(settings, chat_id: int, title: str) -> None:
+    conn = await open_db(settings.db_path)
+    try:
+        await add_chat(conn, chat_id, title, None)
+    finally:
+        await conn.close()
+
+
+async def test_leads_chat_in_the_allowlist_refuses_to_start_with_exit_2(
+    settings_factory, monkeypatch, caplog
+):
+    settings = settings_factory()
+    await _seed_titled_chat(settings, settings.notify_leads_chat_id, "Secret Title")
+    writers = _capture_writer(monkeypatch)
+    caplog.set_level(logging.INFO, logger="shaitan")
+    client_factory, sender_factory = _Unreachable(), _Unreachable()
+    before = set(asyncio.all_tasks())
+
+    code = await run_service(
+        settings,
+        client_factory=client_factory,
+        sender_factory=sender_factory,
+        install_signal_handlers=False,
+    )
+
+    assert code == main_module.EXIT_CONFIG == 2
+    assert client_factory.calls == 0
+    assert sender_factory.calls == 0
+    assert str(settings.notify_leads_chat_id) in caplog.text
+    assert "Secret Title" not in caplog.text
+    assert _leftover_tasks(before) == []
+    await _assert_closed(writers[0])
+
+
+async def test_admin_chat_in_the_allowlist_refuses_to_start_with_exit_2(
+    settings_factory, monkeypatch, caplog
+):
+    settings = settings_factory(notify_admin_chat_id=ADMIN_CHAT)
+    await _seed_titled_chat(settings, ADMIN_CHAT, "Secret Title")
+    writers = _capture_writer(monkeypatch)
+    caplog.set_level(logging.INFO, logger="shaitan")
+    client_factory, sender_factory = _Unreachable(), _Unreachable()
+    before = set(asyncio.all_tasks())
+
+    code = await run_service(
+        settings,
+        client_factory=client_factory,
+        sender_factory=sender_factory,
+        install_signal_handlers=False,
+    )
+
+    assert code == main_module.EXIT_CONFIG
+    assert client_factory.calls == 0
+    assert sender_factory.calls == 0
+    assert str(ADMIN_CHAT) in caplog.text
+    assert "Secret Title" not in caplog.text
+    assert _leftover_tasks(before) == []
+    await _assert_closed(writers[0])
+
+
+def test_destination_conflict_lists_sorted_distinct_ids(settings_factory):
+    settings = settings_factory(notify_admin_chat_id=ADMIN_CHAT)
+    allowlist = {
+        ADMIN_CHAT: object(),
+        settings.notify_leads_chat_id: object(),
+        ALLOWED_CHAT: object(),
+    }
+
+    found = main_module.destination_conflict(settings, allowlist)
+
+    assert found == sorted([ADMIN_CHAT, settings.notify_leads_chat_id])
+    assert main_module.destination_conflict(settings, {ALLOWED_CHAT: object()}) == []
+    same = settings_factory()  # the admin chat falls back to the leads chat
+    assert main_module.destination_conflict(same, {same.notify_leads_chat_id: object()}) == [
+        same.notify_leads_chat_id
+    ]
+
+
+async def test_dead_notifier_disconnects_the_client_and_exits_5(settings_factory, monkeypatch):
+    settings = settings_factory()
+    writers = _capture_writer(monkeypatch)
+    sender = FakeSender()
+
+    async def failing_notifier(*args, **kwargs):
+        raise RuntimeError("notifier boom")
+
+    monkeypatch.setattr(main_module, "run_notifier", failing_notifier)
+    client = WaitingClient()
+
+    code = await asyncio.wait_for(_run(settings, client, sender), timeout=20)
+
+    assert code == main_module.EXIT_WORKER_FAILED == 5
+    assert "disconnect" in client.calls
+    await _assert_closed(writers[0])
+    assert sender.closed
+
+
+async def test_unexpectedly_returning_notifier_exits_5(settings_factory, monkeypatch, caplog):
+    settings = settings_factory()
+    caplog.set_level(logging.INFO, logger="shaitan")
+
+    async def returning_notifier(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(main_module, "run_notifier", returning_notifier)
+    client = WaitingClient()
+
+    code = await asyncio.wait_for(_run(settings, client), timeout=20)
+
+    assert code == main_module.EXIT_WORKER_FAILED
+    assert "disconnect" in client.calls
+    assert "task ended unexpectedly name=notifier" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["run_silence_monitor", "run_digest"])
+async def test_dead_silence_monitor_or_digest_exits_5(settings_factory, monkeypatch, name):
+    settings = settings_factory()
+    sender = FakeSender()
+
+    async def failing(*args, **kwargs):
+        raise RuntimeError("loop boom")
+
+    monkeypatch.setattr(main_module, name, failing)
+    client = WaitingClient()
+
+    code = await asyncio.wait_for(_run(settings, client, sender), timeout=20)
+
+    assert code == main_module.EXIT_WORKER_FAILED
+    assert "disconnect" in client.calls
+    assert sender.closed
+
+
+async def test_deaf_watchdog_exits_6_through_the_drain(settings_factory, monkeypatch):
+    settings = settings_factory()
+    writers = _capture_writer(monkeypatch)
+    sender = FakeSender()
+
+    async def deaf_watchdog(state, probe, paced, received, on_deaf, **kwargs):
+        on_deaf()
+
+    monkeypatch.setattr(main_module, "run_watchdog", deaf_watchdog)
+    client = WaitingClient()
+
+    code = await asyncio.wait_for(_run(settings, client, sender), timeout=20)
+
+    assert code == main_module.EXIT_DEAF == 6
+    assert "disconnect" in client.calls
+    await _assert_closed(writers[0])
+    assert sender.closed
+
+
+class _AlwaysDestinationError(FakeSender):
+    async def send_text(self, chat_id, text, **kwargs):
+        await super().send_text(chat_id, text, **kwargs)
+        raise DestinationError("chat not found")
+
+
+async def test_bot_api_failure_never_stops_ingest(settings_factory, make_event):
+    settings = settings_factory()
+    await _seed_rules(settings)
+    sender = _AlwaysDestinationError()
+    events_ = [
+        _event(make_event, ALLOWED_CHAT, 1, "Нужен ремонт квартиры", sender_id=111),
+        _event(make_event, ALLOWED_CHAT, 2, "Срочно ремонт офиса", sender_id=222),
+    ]
+    client = UntilClient(lambda: bool(_cards(sender)), events=events_)
+    before = set(asyncio.all_tasks())
+
+    code = await asyncio.wait_for(_run(settings, client, sender), timeout=30)
+
+    assert code == EXIT_OK  # a failing sender never ends the service
+    assert not client.timed_out
+    leads = await _query(settings, "SELECT message_id, tg_notified_at FROM leads ORDER BY 1")
+    assert leads == [(1, None), (2, None)]  # committed and still pending
+    assert _leftover_tasks(before) == []
+    assert sender.closed
+
+
+class _HoldingSender(FakeSender):
+    """Holds every card in flight until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_flight = asyncio.Event()
+        self.release = asyncio.Event()
+        self.finished: list[str] = []
+
+    async def send_text(self, chat_id, text, **kwargs):
+        if CARD_MARK not in text:
+            return await super().send_text(chat_id, text, **kwargs)
+        self.in_flight.set()
+        await self.release.wait()
+        message_id = await super().send_text(chat_id, text, **kwargs)
+        self.finished.append(text)
+        return message_id
+
+
+async def test_stop_during_an_in_flight_send_finishes_and_marks_it(
+    settings_factory, make_event, monkeypatch
+):
+    settings = settings_factory()
+    await _seed_rules(settings)
+    writers = _capture_writer(monkeypatch)
+    sender = _HoldingSender()
+
+    class DisconnectReleasesLate(UntilClient):
+        async def disconnect(self) -> None:
+            await super().disconnect()
+            # The send ends only after the drain has already begun to wait for it.
+            asyncio.get_running_loop().call_later(0.3, sender.release.set)
+
+    client = DisconnectReleasesLate(
+        sender.in_flight.is_set,
+        events=[_event(make_event, ALLOWED_CHAT, 1, "Нужен ремонт квартиры", sender_id=111)],
+    )
+
+    code = await asyncio.wait_for(_run(settings, client, sender), timeout=30)
+
+    assert code == EXIT_OK
+    assert not client.timed_out
+    assert len(sender.finished) == 1  # the card on the wire completed
+    await _assert_closed(writers[0])
+    (row,) = await _query(settings, "SELECT tg_notified_at FROM leads")
+    assert row[0] is not None  # and its mark committed before the connection closed
+    assert sender.closed
+
+
+async def test_digest_and_silence_and_watchdog_tasks_are_cancelled_during_shutdown(
+    settings_factory, monkeypatch
+):
+    settings = settings_factory()
+    started: set[str] = set()
+    cancelled: set[str] = set()
+
+    def forever(name: str):
+        async def task(*args, **kwargs):
+            started.add(name)
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                cancelled.add(name)
+                raise
+
+        return task
+
+    for name in ("run_digest", "run_silence_monitor", "run_watchdog"):
+        monkeypatch.setattr(main_module, name, forever(name))
+    client = UntilClient(lambda: len(started) == 3)
+    before = set(asyncio.all_tasks())
+
+    code = await asyncio.wait_for(_run(settings, client), timeout=30)
+
+    assert code == EXIT_OK
+    assert not client.timed_out
+    assert started == cancelled == {"run_digest", "run_silence_monitor", "run_watchdog"}
+    assert _leftover_tasks(before) == []
+
+
+async def test_restart_over_the_same_database_resends_nothing(
+    settings_factory, make_event, monkeypatch
+):
+    settings = settings_factory()
+    await _seed_rules(settings)
+    first_sender = FakeSender()
+    first = UntilClient(
+        lambda: bool(_cards(first_sender)),
+        events=[_event(make_event, ALLOWED_CHAT, 1, "Нужен ремонт квартиры", sender_id=111)],
+    )
+    assert await asyncio.wait_for(_run(settings, first, first_sender), timeout=30) == EXIT_OK
+    assert not first.timed_out
+    assert len(_cards(first_sender)) == 1
+
+    passes: list[int] = []
+    real_pass = outbox_module.notify_pass
+
+    async def counting_pass(*args, **kwargs):
+        result = await real_pass(*args, **kwargs)
+        passes.append(1)
+        return result
+
+    monkeypatch.setattr(outbox_module, "notify_pass", counting_pass)
+    second_sender = FakeSender()
+    second = UntilClient(lambda: bool(passes) and bool(_startup_notices(second_sender)))
+
+    assert await asyncio.wait_for(_run(settings, second, second_sender), timeout=30) == EXIT_OK
+
+    assert not second.timed_out
+    assert _cards(second_sender) == []  # the delivered lead is not sent again
+    (notice,) = _startup_notices(second_sender)
+    assert notice.text == render_startup_notice(1, 0)  # nothing is left unsent
+
+
+async def test_unauthorized_path_has_no_watchdog_and_no_leftover_task(
+    settings_factory, monkeypatch
+):
+    settings = settings_factory()
+    writers = _capture_writer(monkeypatch)
+    started: list[str] = []
+
+    async def watchdog(*args, **kwargs):
+        started.append("run_watchdog")
+
+    monkeypatch.setattr(main_module, "run_watchdog", watchdog)
+    sender = FakeSender()
+    client = FakeClient(authorized=False)
+    before = set(asyncio.all_tasks())
+
+    code = await _run(settings, client, sender)
+
+    assert code == EXIT_NOT_AUTHORIZED
+    assert client.handlers == []  # no ingest handler and no Raw stamp
+    assert started == []
+    assert _startup_notices(sender) == []
+    assert _leftover_tasks(before) == []
+    await _assert_closed(writers[0])
+    assert sender.closed

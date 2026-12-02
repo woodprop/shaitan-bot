@@ -485,6 +485,13 @@ SERVICE_ORDER: tuple[tuple[str, str], ...] = (
     ("open_writer", "client_factory"),
     ("run_worker", "client_factory"),
     ("run_purge", "client_factory"),
+    ("destination_conflict", "run_worker"),
+    ("destination_conflict", "sender_factory"),
+    ("run_worker", "sender_factory"),
+    ("sender_factory", "run_notifier"),
+    ("run_notifier", "client_factory"),
+    ("run_silence_monitor", "client_factory"),
+    ("run_digest", "client_factory"),
 )
 
 
@@ -598,6 +605,136 @@ def test_register_watchdog_attaches_one_bare_raw_builder():
 
 def test_ingest_module_registers_no_raw_handler():
     assert _raw_builder_calls(_parse(INGEST_PY)) == []
+
+
+# --- the drain stops the pipeline in the confirmed order, the Bot API session last (D-97) ----
+
+DRAIN_STEPS: tuple[str, ...] = (
+    "watchdog",
+    "digest",
+    "silence",
+    "startup",
+    "notifier",
+    "worker",
+    "purge",
+    "spool",
+    "connection",
+    "sender",
+)
+
+
+def _run_step_names(func: ast.AST) -> list[str]:
+    """The literal first argument of every ``_run_step`` call, in source order."""
+    calls = [
+        node
+        for node in ast.walk(func)
+        if isinstance(node, ast.Call)
+        and _call_name(node) == "_run_step"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+    ]
+    calls.sort(key=lambda node: (node.lineno, node.col_offset))
+    return [call.args[0].value for call in calls]
+
+
+def _sender_step_in_a_finally(func: ast.AST) -> bool:
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Try):
+            continue
+        for statement in node.finalbody:
+            for inner in ast.walk(statement):
+                if (
+                    isinstance(inner, ast.Call)
+                    and _call_name(inner) == "_run_step"
+                    and inner.args
+                    and isinstance(inner.args[0], ast.Constant)
+                    and inner.args[0].value == "sender"
+                ):
+                    return True
+    return False
+
+
+def drain_order_problem(source: str, expected: tuple[str, ...] = DRAIN_STEPS) -> str | None:
+    """None when ``_drain`` runs exactly ``expected`` in order, with ``sender`` in a finally."""
+    func = find_function(ast.parse(source), "_drain")
+    if func is None:
+        return "async function _drain not found"
+    names = _run_step_names(func)
+    if names != list(expected):
+        return f"_drain runs steps {names}, expected {list(expected)}"
+    if not _sender_step_in_a_finally(func):
+        return "the sender step is not inside the finalbody of a try"
+    return None
+
+
+def test_drain_runs_steps_in_the_confirmed_order():
+    problem = drain_order_problem(MAIN_PY.read_text(encoding="utf-8"))
+    assert problem is None, f"{MAIN_PY}: {problem}"
+
+
+def test_exit_codes_are_distinct_and_deaf_is_6():
+    from shaitan import main as main_module
+
+    codes = [
+        main_module.EXIT_OK,
+        main_module.EXIT_CONFIG,
+        main_module.EXIT_LOCK_HELD,
+        main_module.EXIT_NOT_AUTHORIZED,
+        main_module.EXIT_WORKER_FAILED,
+        main_module.EXIT_DEAF,
+    ]
+    assert main_module.EXIT_WORKER_FAILED == 5
+    assert main_module.EXIT_DEAF == 6
+    assert len(set(codes)) == len(codes)
+
+
+def _synthetic_drain(steps: list[str], *, sender_in_finally: bool = True) -> str:
+    body = "".join(f"        await _run_step({name!r}, work)\n" for name in steps if name != "sender")
+    if sender_in_finally:
+        return (
+            "async def _drain(pipe, conn):\n"
+            "    try:\n"
+            f"{body}"
+            "    finally:\n"
+            "        await _run_step('sender', work)\n"
+        )
+    return (
+        "async def _drain(pipe, conn):\n"
+        "    try:\n"
+        f"{body}"
+        "    finally:\n"
+        "        pass\n"
+        "    await _run_step('sender', work)\n"
+    )
+
+
+def test_checker_accepts_a_conforming_drain():
+    assert drain_order_problem(_synthetic_drain(list(DRAIN_STEPS))) is None
+
+
+def test_checker_detects_a_sender_step_before_the_connection_step():
+    steps = list(DRAIN_STEPS)
+    steps.remove("sender")
+    steps.insert(steps.index("connection"), "sender")
+    source = (
+        "async def _drain(pipe, conn):\n"
+        + "".join(f"    await _run_step({name!r}, work)\n" for name in steps)
+    )
+
+    problem = drain_order_problem(source)
+
+    assert problem is not None and "expected" in problem
+
+
+def test_checker_detects_a_sender_step_outside_a_finally():
+    problem = drain_order_problem(_synthetic_drain(list(DRAIN_STEPS), sender_in_finally=False))
+    assert problem is not None and "finalbody" in problem
+
+
+def test_checker_detects_a_drain_missing_a_step():
+    steps = [name for name in DRAIN_STEPS if name != "silence"]
+    problem = drain_order_problem(_synthetic_drain(steps))
+    assert problem is not None and "silence" in problem
 
 
 def test_checker_flags_a_raw_handler_that_awaits_or_calls_out():
