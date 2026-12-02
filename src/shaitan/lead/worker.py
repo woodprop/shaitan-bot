@@ -55,6 +55,9 @@ class WorkerState:
 
     audited_skipped: frozenset[int] = frozenset()
     depth_warned: bool = False
+    # Set after every committed lead so the notifier reacts at once (D-71). Created by the
+    # composition root; ``None`` leaves the Phase 3 behaviour untouched.
+    wake: asyncio.Event | None = None
 
 
 def first_match_per_niche(matches: list[Match]) -> list[Match]:
@@ -85,15 +88,19 @@ async def run_worker(
     *,
     now: Callable[[], datetime] | None = None,
     spool: Any = None,
+    wake: asyncio.Event | None = None,
 ) -> None:
     """Consume ``queue`` until :data:`WORKER_STOP` is received.
 
     With a ``spool``, the slot of every spooled :class:`IngestedMessage` is released once the
     item has been processed or has failed (D-49, D-54). A cancellation or the stop sentinel
     releases nothing: an item that was not handled must stay on disk for the next start.
+
+    With a ``wake`` event, it is set after every committed lead so the notifier delivers the
+    card without waiting for its poll (D-71).
     """
     clock_now = now if now is not None else clock.now_utc
-    state = WorkerState()
+    state = WorkerState(wake=wake)
     while True:
         item = await queue.get()
         handled = False
@@ -230,7 +237,9 @@ async def process_message(
         evaluation = engine.evaluate(item.text, niche_ids) if niche_ids else None
         suppressed: list[tuple[GateOutcome, Match]] = []
         if evaluation is not None:
-            suppressed = await _run_gates(conn, evaluation.matches, item, lock, created_at, cutoff)
+            suppressed = await _run_gates(
+                conn, evaluation.matches, item, lock, created_at, cutoff, wake=state.wake
+            )
             await _audit_suppressed(conn, suppressed, item, lock, created_at)
             await _audit_vetoed(conn, evaluation.vetoed, item, lock, created_at)
         await _audit_skipped_regexes(conn, engine, state, lock, created_at)
@@ -274,8 +283,14 @@ async def _run_gates(
     lock: asyncio.Lock,
     created_at: str,
     cutoff: str,
+    *,
+    wake: asyncio.Event | None = None,
 ) -> list[tuple[GateOutcome, Match]]:
-    """Run the accept gate once per niche; return the matches the gate did not store."""
+    """Run the accept gate once per niche; return the matches the gate did not store.
+
+    A stored lead sets ``wake`` after its commit (one non-blocking call, D-71); a dedup or
+    replay outcome and a failed gate never do.
+    """
     not_stored: list[tuple[GateOutcome, Match]] = []
     for match in first_match_per_niche(matches):
         lead = NewLead(
@@ -318,6 +333,8 @@ async def _run_gates(
                 lead.message_id,
                 int(item.sender_cached),
             )
+            if wake is not None:
+                wake.set()
         else:
             not_stored.append((outcome, match))
     return not_stored
