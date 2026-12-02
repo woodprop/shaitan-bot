@@ -390,8 +390,7 @@ async def test_strict_fifo_by_created_at_then_lead_id(notify_db, tmp_path):
 
     await _pass(conn, lock, sender, settings, NotifierState(), clock)
 
-    order = [c.text.rstrip().rsplit("
-", 1)[-1][-12:] for c in sender.calls]
+    order = [c.text.rstrip().splitlines()[-1][-19:-7] for c in sender.calls]
     assert order == ["000000000002", "000000000003", "000000000001"]
 
 
