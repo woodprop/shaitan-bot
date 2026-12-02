@@ -485,6 +485,13 @@ SERVICE_ORDER: tuple[tuple[str, str], ...] = (
     ("open_writer", "client_factory"),
     ("run_worker", "client_factory"),
     ("run_purge", "client_factory"),
+    ("destination_conflict", "run_worker"),
+    ("destination_conflict", "sender_factory"),
+    ("run_worker", "sender_factory"),
+    ("sender_factory", "run_notifier"),
+    ("run_notifier", "client_factory"),
+    ("run_silence_monitor", "client_factory"),
+    ("run_digest", "client_factory"),
 )
 
 

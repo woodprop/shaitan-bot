@@ -4,9 +4,13 @@ Startup guard order is fixed: configuration, logging, state directory, instance 
 then database work. A bad configuration stops startup before anything else is touched.
 
 ``run_service`` is the composition root of the ingest-to-lead pipeline (D-42). Startup order:
-owner-only umask, writer connection, allowlist, rule engine, one shared write lock, the
-unbounded queue, the crash spool (recovered items are queued before anything live), the worker
-task and the purge task, and only then the Telegram client, its connection and the handlers.
+owner-only umask, writer connection, allowlist, the destination guard (a destination chat that
+is also monitored stops the start with exit code 2, D-94), rule engine, one shared write lock,
+the unbounded queue, the crash spool (recovered items are queued before anything live), the
+shared wake event, the worker task and the purge task, the Bot API sender from ``sender_factory``
+wrapped in one ``PacedSender``, the notifier, silence monitor and digest tasks, and only then the
+Telegram client, its connection and the handlers. After authorization the Raw stamp handler is
+registered, the watchdog task starts and the startup notice goes out in a background task.
 Shutdown order (``_drain``): the client disconnects, then the watchdog, digest, silence and
 startup tasks are cancelled, the notifier is stopped after its in-flight send and mark, the stop
 sentinel is queued and the worker awaited so every earlier item is committed, the purge task is
@@ -37,18 +41,32 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 
 from shaitan.config import ConfigError, Settings, load_settings
 from shaitan.db import Chat, load_allowlist, open_db
 from shaitan.ingest import register_edit_delete, register_ingest
+from shaitan.lead import clock
 from shaitan.lead.items import WORKER_STOP
 from shaitan.lead.purge import run_purge
 from shaitan.lead.spool import Spool
 from shaitan.lead.store import open_writer
 from shaitan.lead.worker import run_worker, watch_worker
 from shaitan.logging import setup_logging
+from shaitan.notify.alerts import render_startup_notice
+from shaitan.notify.digest import run_digest
+from shaitan.notify.outbox import count_pending, run_notifier
+from shaitan.notify.paced import PacedSender, send_bounded
+from shaitan.notify.silence import run_silence_monitor
+from shaitan.notify.telegram import make_sender
+from shaitan.notify.watchdog import (
+    WatchState,
+    make_probe,
+    register_watchdog,
+    run_watchdog,
+)
 from shaitan.rules import Engine
 from shaitan.rules.load import make_sqlite_loader
 from shaitan.session import (
@@ -330,6 +348,42 @@ async def _drain(pipe: _Pipeline, conn: aiosqlite.Connection) -> None:
             await _run_step("sender", pipe.sender.aclose)
 
 
+def destination_conflict(settings: Settings, allowlist: dict[int, Chat]) -> list[int]:
+    """The destination chat ids that are also monitored chats, sorted and distinct (D-94).
+
+    A card posted into a monitored chat would be read back by the userbot and matched as a lead,
+    so the service refuses to start while this is non-empty.
+    """
+    destinations = {settings.notify_leads_chat_id, settings.effective_admin_chat_id}
+    return sorted(chat_id for chat_id in destinations if chat_id in allowlist)
+
+
+async def _startup_notice(
+    conn: aiosqlite.Connection,
+    lock: asyncio.Lock,
+    paced: PacedSender,
+    settings: Settings,
+    chats: int,
+) -> None:
+    """Tell the admin chat the service is up, with the chat and unsent lead counts (D-66).
+
+    Best effort: nothing is persisted, a failure is logged by class only and never blocks or
+    stops the service.
+    """
+    try:
+        pending = await count_pending(conn, lock)
+        await send_bounded(
+            paced,
+            settings.effective_admin_chat_id,
+            render_startup_notice(chats, pending),
+            kind="startup",
+            max_attempts=settings.notify_alert_max_attempts,
+            backoff_cap_s=settings.notify_backoff_max_s,
+        )
+    except Exception as exc:  # noqa: BLE001 - the startup notice is best effort
+        log.warning("startup notice failed exc_type=%s", type(exc).__name__)
+
+
 async def _serve(
     client: Any,
     settings: Settings,
@@ -338,6 +392,10 @@ async def _serve(
     spool: Spool,
     watch: _FatalWatch,
     *,
+    pipe: _Pipeline,
+    paced: PacedSender,
+    conn: aiosqlite.Connection,
+    lock: asyncio.Lock,
     install_signal_handlers: bool,
 ) -> int:
     """Connect, check the session, register the handlers and run until disconnected."""
@@ -364,6 +422,20 @@ async def _serve(
             trace=settings.log_level == "DEBUG",
         )
         register_edit_delete(client, allowlist, queue=queue)
+
+        # Only an authorized session reaches this point: the unauthorized path registers no
+        # handler and starts neither the watchdog nor the startup notice.
+        watch_state = WatchState()
+        register_watchdog(client, watch_state)
+        pipe.watchdog = asyncio.create_task(
+            run_watchdog(
+                watch_state, make_probe(client), paced, settings, watch.deaf_callback(client)
+            )
+        )
+        watch_worker(pipe.watchdog, watch.callback(client))
+        pipe.startup = asyncio.create_task(
+            _startup_notice(conn, lock, paced, settings, len(allowlist))
+        )
         log.info("service ready chats=%d", len(allowlist))
 
         if watch.failure is not None:
@@ -385,6 +457,7 @@ async def run_service(
     settings: Settings,
     *,
     client_factory: Callable[[Settings], Any] = make_client,
+    sender_factory: Callable[[Settings], Any] = make_sender,
     install_signal_handlers: bool = True,
 ) -> int:
     # FIRST statement, before the database is opened and before any client exists: the
@@ -400,6 +473,12 @@ async def run_service(
     code = EXIT_OK
     try:
         allowlist = await load_allowlist(conn)
+        # Before any task, sender or client exists: the bot's own cards must never re-enter
+        # ingest (D-94). Ids only, never titles.
+        conflict = destination_conflict(settings, allowlist)
+        if conflict:
+            log.error("destination chat id is also a monitored chat ids=%s", conflict)
+            return EXIT_CONFIG
         if not allowlist:
             log.warning("allowlist is empty; the service will run but ingest nothing")
 
@@ -413,15 +492,40 @@ async def run_service(
         # Recovered items go in first, so they precede every live item.
         for item in spool.recover():
             queue.put_nowait(item)
-        # The worker and the purge task exist before the client connects: the first live
-        # message finds a consumer already running.
+        # One wake event: the worker sets it after a commit, the notifier waits on it (D-86).
+        wake = asyncio.Event()
+        pipe.wake = wake
+        # The worker, the purge task and the notification tasks exist before the client
+        # connects: the first live message finds a consumer already running.
         pipe.worker = asyncio.create_task(
-            run_worker(conn, engine, queue, settings, lock, spool=spool)
+            run_worker(conn, engine, queue, settings, lock, spool=spool, wake=wake)
         )
         pipe.purge = asyncio.create_task(run_purge(conn, settings, lock))
 
+        sender = sender_factory(settings)
+        pipe.sender = sender  # closed last by the drain, even if a later line raises
+        # One bucket per destination chat, shared by cards, summaries, alerts and digests (D-95).
+        paced = PacedSender(
+            sender,
+            capacity=settings.notify_chat_burst,
+            per_minute=settings.notify_chat_max_per_min,
+        )
+        tz = ZoneInfo(settings.display_tz)
+        notifier_stop = asyncio.Event()
+        pipe.notifier_stop = notifier_stop
+        pipe.notifier = asyncio.create_task(
+            run_notifier(conn, lock, paced, settings, wake, stop=notifier_stop, tz=tz)
+        )
+        pipe.silence = asyncio.create_task(
+            run_silence_monitor(conn, lock, paced, settings, service_start=clock.now_utc())
+        )
+        pipe.digest = asyncio.create_task(run_digest(conn, lock, paced, settings, tz=tz))
+
         client = client_factory(settings)
         watch_worker(pipe.worker, watch.callback(client))
+        watch.watch_loop(pipe.notifier, client, "notifier")
+        watch.watch_loop(pipe.silence, client, "silence")
+        watch.watch_loop(pipe.digest, client, "digest")
         code = await _serve(
             client,
             settings,
@@ -429,6 +533,10 @@ async def run_service(
             queue,
             spool,
             watch,
+            pipe=pipe,
+            paced=paced,
+            conn=conn,
+            lock=lock,
             install_signal_handlers=install_signal_handlers,
         )
     finally:

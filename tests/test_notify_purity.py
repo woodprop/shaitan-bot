@@ -236,6 +236,14 @@ def test_io_module_names_that_exist_are_in_the_io_set():
         assert name in IO_MODULES, name
 
 
+def test_every_io_module_name_exists():
+    # Every plan has landed: a name in IO_MODULES that matches no file is a typo or a module
+    # that was never written, and would silently weaken the wall.
+    existing = {path.name for path in _module_files()}
+    missing = IO_MODULES - existing
+    assert not missing, f"IO_MODULES names files that do not exist: {sorted(missing)}"
+
+
 def test_pure_modules_leave_io_libraries_unloaded(child_env):
     # -I ignores PYTHONPATH, so the script puts this checkout's src first itself; the
     # assertion on __file__ proves the modules under test are the ones in this tree.
@@ -334,7 +342,15 @@ def test_checker_flags_percent_format_and_concat_passed_to_execute():
 
 
 def test_checker_flags_print_and_input_calls_in_every_module():
-    for name in ("card.py", "outbox.py", "telegram.py", "watchdog.py"):
+    for name in (
+        "card.py",
+        "outbox.py",
+        "telegram.py",
+        "watchdog.py",
+        "paced.py",
+        "silence.py",
+        "digest.py",
+    ):
         assert all_offenders("print('x')\n", filename=name), name
         assert all_offenders("input()\n", filename=name), name
 
