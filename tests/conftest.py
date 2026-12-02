@@ -18,25 +18,50 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
 
 # Exact variables the application reads; removed so a developer shell never leaks in.
-_APP_ENV_VARS = ("STATE_DIR", "LOG_LEVEL")
+_APP_ENV_VARS = ("STATE_DIR", "LOG_LEVEL", "DISPLAY_TZ", "ADMIN_BOT_TOKEN")
+
+# Valid defaults for the Phase 4 required values (D-102). The chat id is one no seeded test
+# chat uses; tests/notify_support.py mirrors both.
+TEST_BOT_TOKEN = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+TEST_LEADS_CHAT_ID = -1007770000001
 
 
 def _is_app_env_var(name: str) -> bool:
-    return name.startswith(("TG_", "RULES_", "INGEST_", "DEDUP_", "RAW_TEXT_")) or (
-        name in _APP_ENV_VARS
-    )
+    return name.startswith(
+        (
+            "TG_",
+            "RULES_",
+            "INGEST_",
+            "DEDUP_",
+            "RAW_TEXT_",
+            "NOTIFY_",
+            "HEARTBEAT_",
+            "DIGEST_",
+        )
+    ) or (name in _APP_ENV_VARS)
 
 
 @pytest.fixture
 def clean_env(monkeypatch):
     """Delete every application environment variable.
 
-    Covers TG_*, RULES_*, INGEST_*, DEDUP_*, RAW_TEXT_*, STATE_DIR and LOG_LEVEL.
+    Covers TG_*, RULES_*, INGEST_*, DEDUP_*, RAW_TEXT_*, NOTIFY_*, HEARTBEAT_*, DIGEST_*,
+    STATE_DIR, LOG_LEVEL, DISPLAY_TZ and ADMIN_BOT_TOKEN.
     """
     for name in list(os.environ):
         if _is_app_env_var(name):
             monkeypatch.delenv(name, raising=False)
     return monkeypatch
+
+
+@pytest.fixture
+def service_env(clean_env):
+    """A clean environment holding every required service value (credentials and chat ids)."""
+    clean_env.setenv("TG_API_ID", "12345")
+    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
+    clean_env.setenv("ADMIN_BOT_TOKEN", TEST_BOT_TOKEN)
+    clean_env.setenv("NOTIFY_LEADS_CHAT_ID", str(TEST_LEADS_CHAT_ID))
+    return clean_env
 
 
 @pytest.fixture
@@ -48,6 +73,8 @@ def settings_factory(tmp_path):
         params = {
             "tg_api_id": 12345,
             "tg_api_hash": "0123456789abcdef",
+            "admin_bot_token": TEST_BOT_TOKEN,
+            "notify_leads_chat_id": TEST_LEADS_CHAT_ID,
             "state_dir": tmp_path / "state",
         }
         params.update(overrides)

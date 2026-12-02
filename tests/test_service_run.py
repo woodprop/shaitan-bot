@@ -470,7 +470,7 @@ async def test_unauthorized_exits_4_without_handler(settings_factory, caplog, ca
 
 
 def test_lock_is_releasable_after_main_returns(
-    settings_factory, clean_env, tmp_path, monkeypatch
+    settings_factory, service_env, clean_env, tmp_path, monkeypatch
 ):
     settings = settings_factory()
     seen: list[Any] = []
@@ -479,8 +479,6 @@ def test_lock_is_releasable_after_main_returns(
         seen.append(received_settings)
         return EXIT_NOT_AUTHORIZED
 
-    clean_env.setenv("TG_API_ID", "12345")
-    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
     clean_env.setenv("STATE_DIR", str(settings.state_dir))
     clean_env.chdir(tmp_path)  # no .env here
     monkeypatch.setattr(main_module, "run_service", fake_run_service)
@@ -494,15 +492,13 @@ def test_lock_is_releasable_after_main_returns(
 
 
 def test_keyboard_interrupt_returns_ok_and_releases_lock(
-    settings_factory, clean_env, tmp_path, monkeypatch, capsys
+    settings_factory, service_env, clean_env, tmp_path, monkeypatch, capsys
 ):
     settings = settings_factory()
 
     async def interrupted(_settings):
         raise KeyboardInterrupt
 
-    clean_env.setenv("TG_API_ID", "12345")
-    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
     clean_env.setenv("STATE_DIR", str(settings.state_dir))
     clean_env.chdir(tmp_path)
     monkeypatch.setattr(main_module, "run_service", interrupted)
@@ -705,7 +701,7 @@ async def test_purge_task_is_cancelled_during_shutdown(settings_factory, monkeyp
 
 
 def test_main_reconfigures_stdout_to_utf8(
-    settings_factory, clean_env, tmp_path, monkeypatch
+    settings_factory, service_env, clean_env, tmp_path, monkeypatch
 ):
     """An ascii console must not raise UnicodeEncodeError on Cyrillic JSON lines."""
     settings = settings_factory()
@@ -718,8 +714,6 @@ def test_main_reconfigures_stdout_to_utf8(
         emit({"text": "Привет"})
         return EXIT_OK
 
-    clean_env.setenv("TG_API_ID", "12345")
-    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
     clean_env.setenv("STATE_DIR", str(settings.state_dir))
     clean_env.chdir(tmp_path)
     monkeypatch.setattr(sys, "stdout", ascii_stdout)

@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import pytest
+from conftest import TEST_BOT_TOKEN, TEST_LEADS_CHAT_ID
 
 from shaitan.db import SCHEMA_VERSION
 
@@ -27,12 +28,14 @@ def run_check(tmp_path, child_env):
     return _run
 
 
-def test_no_variables_exits_2_naming_both(run_check):
+def test_no_variables_exits_2_naming_every_required_value(run_check):
     result = run_check()
     assert result.returncode == 2
     assert result.stderr.startswith("Missing required environment value(s):")
     assert "TG_API_ID" in result.stderr
     assert "TG_API_HASH" in result.stderr
+    assert "ADMIN_BOT_TOKEN" in result.stderr
+    assert "NOTIFY_LEADS_CHAT_ID" in result.stderr
     assert "Traceback" not in result.stderr
     assert result.stdout == ""
 
@@ -48,7 +51,11 @@ def test_only_api_id_names_only_the_hash(run_check):
 def test_valid_environment_creates_db_and_exits_0(run_check, tmp_path):
     state_dir = tmp_path / "state"
     result = run_check(
-        TG_API_ID="12345", TG_API_HASH="0123456789abcdef", STATE_DIR=str(state_dir)
+        TG_API_ID="12345",
+        TG_API_HASH="0123456789abcdef",
+        ADMIN_BOT_TOKEN=TEST_BOT_TOKEN,
+        NOTIFY_LEADS_CHAT_ID=str(TEST_LEADS_CHAT_ID),
+        STATE_DIR=str(state_dir),
     )
     assert result.returncode == 0, result.stderr
     assert "preflight ok" in result.stderr
@@ -71,7 +78,11 @@ def test_held_lock_exits_3_and_holder_survives(run_check, tmp_path, lock_holder)
     holder = lock_holder(lock_path)
 
     result = run_check(
-        TG_API_ID="12345", TG_API_HASH="0123456789abcdef", STATE_DIR=str(state_dir)
+        TG_API_ID="12345",
+        TG_API_HASH="0123456789abcdef",
+        ADMIN_BOT_TOKEN=TEST_BOT_TOKEN,
+        NOTIFY_LEADS_CHAT_ID=str(TEST_LEADS_CHAT_ID),
+        STATE_DIR=str(state_dir),
     )
 
     assert result.returncode == 3

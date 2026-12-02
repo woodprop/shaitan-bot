@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import TEST_BOT_TOKEN, TEST_LEADS_CHAT_ID
 from telethon.errors import FloodWaitError, PhoneCodeInvalidError
 
 import login
@@ -230,10 +231,9 @@ def test_main_clean_env_names_api_id(clean_env, tmp_path, capsys):
     assert "Traceback" not in err
 
 
-def test_main_without_phone_names_phone(clean_env, tmp_path, capsys):
+def test_main_without_phone_names_phone(service_env, tmp_path, capsys):
+    clean_env = service_env
     clean_env.chdir(tmp_path)
-    clean_env.setenv("TG_API_ID", "12345")
-    clean_env.setenv("TG_API_HASH", "0123456789abcdef")
     clean_env.setenv("STATE_DIR", str(tmp_path / "state"))
 
     assert login.main([]) == 2
@@ -247,6 +247,8 @@ def _full_env(clean_env, tmp_path):
     clean_env.chdir(tmp_path)
     clean_env.setenv("TG_API_ID", "12345")
     clean_env.setenv("TG_API_HASH", "0123456789abcdef")
+    clean_env.setenv("ADMIN_BOT_TOKEN", TEST_BOT_TOKEN)
+    clean_env.setenv("NOTIFY_LEADS_CHAT_ID", str(TEST_LEADS_CHAT_ID))
     clean_env.setenv("TG_ACCOUNT_PHONE", PHONE)
     clean_env.setenv("STATE_DIR", str(tmp_path / "state"))
 

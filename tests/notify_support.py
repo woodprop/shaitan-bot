@@ -1,8 +1,7 @@
 """Shared fakes and helpers for the notifier tests (Phase 4).
 
 Imported as ``from notify_support import ...``, the same way the lead tests import
-``lead_support``. Plan 04-04 re-points :func:`make_settings` at a real ``Settings`` once the
-notifier fields exist; until then the notifier values are supplied here.
+``lead_support``. :func:`make_settings` builds a real ``Settings`` (plan 04-04).
 """
 
 from __future__ import annotations
@@ -12,17 +11,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import aiosqlite
 from lead_support import new_lead, seed_basic
 
-from shaitan.config import StateSettings
+from shaitan.config import Settings
 from shaitan.db import DB_FILENAME
 from shaitan.lead.store import accept_match, open_writer
 
-LEADS_CHAT = -1007770000001
+# These two mirror tests/conftest.py (TEST_BOT_TOKEN, TEST_LEADS_CHAT_ID).
+TEST_BOT_TOKEN = "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+TEST_LEADS_CHAT_ID = -1007770000001
+LEADS_CHAT = TEST_LEADS_CHAT_ID
 
 # Before every lead the helpers create, so the accept gate's prune deletes nothing.
 _NO_PRUNE_CUTOFF = "2000-01-01T00:00:00.000Z"
@@ -114,17 +115,17 @@ class FakeClock:
         self.mono += seconds
 
 
-def make_settings(tmp_path: Path, **overrides: Any) -> SimpleNamespace:
-    """Build settings for notifier tests; keyword overrides replace attributes, applied last."""
-    values: dict[str, Any] = StateSettings(_env_file=None, state_dir=tmp_path).model_dump()
-    values.update(
-        notify_leads_chat_id=LEADS_CHAT,
-        notify_admin_chat_id=None,
-        effective_admin_chat_id=LEADS_CHAT,
-        notify_poll_interval_s=15,
-    )
+def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    """Build a real ``Settings`` for notifier tests; keyword overrides are applied last."""
+    values: dict[str, Any] = {
+        "tg_api_id": 12345,
+        "tg_api_hash": "0123456789abcdef",
+        "admin_bot_token": TEST_BOT_TOKEN,
+        "notify_leads_chat_id": TEST_LEADS_CHAT_ID,
+        "state_dir": tmp_path,
+    }
     values.update(overrides)
-    return SimpleNamespace(**values)
+    return Settings(_env_file=None, **values)
 
 
 async def seed_pending_lead(
