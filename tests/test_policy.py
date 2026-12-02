@@ -36,7 +36,17 @@ FORBIDDEN_IDENTIFIERS: tuple[str, ...] = (
     "ReadHistoryRequest",
     "ReadMentionsRequest",
     "GetMessagesViewsRequest",
+    "SendMessage",
 )
+
+# (package-relative posix path -> identifiers allowed there), by (module, identifier) pair. The
+# Bot API adapter is a different identity from the Telethon userbot: the BotFather bot may send to
+# its own destination chats, the userbot never may (D-101). Every other identifier stays
+# forbidden in that module too, and every identifier stays forbidden in every other module.
+ALLOWED_IDENTIFIER_SITES: dict[str, frozenset[str]] = {
+    "notify/telegram.py": frozenset({"send_message"}),
+}
+BOT_API_ADAPTER = PACKAGE_DIR / "notify" / "telegram.py"
 
 # Method names that may be *called* as ``<obj>.name(...)`` in the package. client.start()
 # is the interactive login; only login.py (outside the package) may call it.
@@ -75,6 +85,16 @@ def forbidden_identifier_hits(
             (getattr(node, "lineno", 0), name) for name in names if name in forbidden
         )
     return hits
+
+
+def unallowed_identifier_hits(path_key: str, tree: ast.AST) -> list[tuple[int, str]]:
+    """Forbidden-identifier hits in ``tree`` that ``path_key`` is not allowlisted for."""
+    allowed = ALLOWED_IDENTIFIER_SITES.get(path_key, frozenset())
+    return [
+        (line, name)
+        for line, name in forbidden_identifier_hits(tree)
+        if name not in allowed
+    ]
 
 
 def start_call_hits(tree: ast.AST) -> list[tuple[int, str]]:
@@ -150,11 +170,71 @@ def test_package_uses_no_forbidden_write_identifier():
     offenders = [
         f"{path}:{line} uses {name}"
         for path in _package_files()
-        for line, name in forbidden_identifier_hits(_parse(path))
+        for line, name in unallowed_identifier_hits(
+            path.relative_to(PACKAGE_DIR).as_posix(), _parse(path)
+        )
     ]
     assert not offenders, "read-only policy (ToS 1.4) violated:\n" + "\n".join(
         offenders
     )
+
+
+# --- the Bot API adapter is the one scoped exception to the read-only policy (D-101) -------
+
+
+def test_allowlist_names_only_the_bot_api_adapter():
+    assert ALLOWED_IDENTIFIER_SITES == {"notify/telegram.py": frozenset({"send_message"})}
+
+
+def test_bot_api_adapter_file_exists():
+    for key in ALLOWED_IDENTIFIER_SITES:
+        assert (PACKAGE_DIR / key).is_file(), f"allowlist key {key} names no file"
+    assert BOT_API_ADAPTER.is_file()
+
+
+def test_allowlisted_module_still_rejects_other_identifiers():
+    source = (
+        "async def f(bot, client):\n"
+        "    await bot.send_message(1, 'x')\n"
+        "    await client.send_file(1, 'f')\n"
+        "    await client(ReadHistoryRequest(1, 0))\n"
+        "    await bot(SendMessage(chat_id=1, text='x'))\n"
+    )
+    tree = ast.parse(source)
+
+    adapter_hits = unallowed_identifier_hits("notify/telegram.py", tree)
+    assert {name for _line, name in adapter_hits} >= {"send_file", "ReadHistoryRequest"}
+    assert len(adapter_hits) == 3, "send_message is allowed there, the other three are not"
+    assert "send_message" not in {name for _line, name in adapter_hits}
+
+    for other in ("ingest.py", "main.py", "notify/outbox.py"):
+        other_hits = unallowed_identifier_hits(other, tree)
+        assert "send_message" in {name for _line, name in other_hits}, other
+        assert len(other_hits) == 4, other
+
+
+def test_raw_send_method_class_is_forbidden_even_in_the_adapter():
+    tree = ast.parse("async def f(bot):\n    await bot(SendMessage(chat_id=1, text='x'))\n")
+
+    assert unallowed_identifier_hits("notify/telegram.py", tree) != []
+    assert unallowed_identifier_hits("ingest.py", tree) != []
+
+
+def test_aiogram_is_imported_only_by_the_bot_api_adapter():
+    offenders = [
+        f"{path}:{line} imports {module}"
+        for path in _package_files()
+        if path != BOT_API_ADAPTER
+        for line, module in imported_module_hits(_parse(path), frozenset({"aiogram"}))
+    ]
+    assert not offenders, "aiogram escaped the Bot API adapter:\n" + "\n".join(offenders)
+    assert imported_module_hits(_parse(BOT_API_ADAPTER), frozenset({"aiogram"})), (
+        "the adapter must import aiogram"
+    )
+
+
+def test_bot_api_adapter_does_not_import_telethon():
+    assert imported_module_hits(_parse(BOT_API_ADAPTER), frozenset({"telethon"})) == []
 
 
 # --- the handler never blocks the sequential dispatch loop -----------------------------
