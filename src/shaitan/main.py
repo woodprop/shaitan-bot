@@ -7,9 +7,15 @@ then database work. A bad configuration stops startup before anything else is to
 owner-only umask, writer connection, allowlist, rule engine, one shared write lock, the
 unbounded queue, the crash spool (recovered items are queued before anything live), the worker
 task and the purge task, and only then the Telegram client, its connection and the handlers.
-Shutdown order: the client disconnects, the stop sentinel is queued and the worker awaited so
-every earlier item is committed, the purge task is cancelled, the spool and the connection are
-closed. A dead worker disconnects the client and ends the run with ``EXIT_WORKER_FAILED``.
+Shutdown order (``_drain``): the client disconnects, then the watchdog, digest, silence and
+startup tasks are cancelled, the notifier is stopped after its in-flight send and mark, the stop
+sentinel is queued and the worker awaited so every earlier item is committed, the purge task is
+cancelled, the spool and the connection are closed, and the Bot API session is closed last in
+its own ``finally`` (D-97). Every step is isolated, so one failing step never skips the next.
+
+Exit codes: 0 clean stop, 2 configuration, 3 lock held, 4 not authorized, 5 a watched
+background task died (worker, notifier, silence monitor, digest or watchdog), 6 the client was
+deaf (the watchdog's active probe failed for the configured time). The first fatal reason wins.
 
 Telethon's ``catch_up`` stays off (INGEST-06), but that does not disable the library's own
 ``getDifference`` gap recovery after a reconnect (research P9, A10). Whatever it delivers that
@@ -26,7 +32,9 @@ import contextlib
 import logging
 import signal
 import sys
-from collections.abc import Callable
+import traceback
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +65,11 @@ EXIT_CONFIG = 2
 EXIT_LOCK_HELD = 3
 EXIT_NOT_AUTHORIZED = 4
 EXIT_WORKER_FAILED = 5
+EXIT_DEAF = 6
+
+# Upper bound on waiting for the notifier to finish its in-flight send and mark (D-110): the 10 s
+# Bot API request timeout (D-86) plus 5 s for the mark transaction to take the write lock.
+NOTIFIER_STOP_TIMEOUT_S = 15
 
 log = logging.getLogger("shaitan.main")
 
@@ -105,23 +118,78 @@ def _install_signal_handlers(client: Any) -> Callable[[], None]:
     return _remove
 
 
-class _WorkerWatch:
-    """Remembers that the worker task died and disconnects the client when it does (D-49)."""
+def _frames(exc: BaseException) -> str:
+    """The ``file:line:function`` frames of ``exc``, innermost first; never its text or source."""
+    return " <- ".join(
+        f"{Path(f.filename).name}:{f.lineno}:{f.name}"
+        for f in reversed(traceback.extract_tb(exc.__traceback__))
+    )
+
+
+class _FatalWatch:
+    """Records the first fatal reason and disconnects the client when a watched task dies.
+
+    ``failure`` and ``exit_code`` hold the first report only; later reports are ignored, so a
+    cascade (a worker dying, then the notifier failing on the closed connection) cannot change
+    the exit code. ``draining`` is set by :func:`_drain`: a loop task that returns once the
+    service is already stopping is not a failure (D-97).
+    """
 
     def __init__(self) -> None:
         self.failure: BaseException | None = None
+        self.exit_code: int | None = None
+        self.draining = False
         self._tasks: set[asyncio.Future[Any]] = set()
 
-    def callback(self, client: Any) -> Callable[[BaseException], None]:
+    def report(self, client: Any, code: int, exc: BaseException) -> None:
+        if self.exit_code is not None:
+            return
+        self.failure = exc
+        self.exit_code = code
+        # Telethon's disconnect() may return a Future, not a coroutine (see the signal
+        # handler above), so ensure_future rather than create_task.
+        task = asyncio.ensure_future(client.disconnect())
+        self._tasks.add(task)
+        task.add_done_callback(self._finished)
+
+    def callback(
+        self, client: Any, code: int = EXIT_WORKER_FAILED
+    ) -> Callable[[BaseException], None]:
+        """The ``on_failure`` function accepted by ``watch_worker``."""
+
         def on_failure(exc: BaseException) -> None:
-            self.failure = exc
-            # Telethon's disconnect() may return a Future, not a coroutine (see the signal
-            # handler above), so ensure_future rather than create_task.
-            task = asyncio.ensure_future(client.disconnect())
-            self._tasks.add(task)
-            task.add_done_callback(self._finished)
+            self.report(client, code, exc)
 
         return on_failure
+
+    def deaf_callback(self, client: Any) -> Callable[[], None]:
+        """The no-argument ``on_deaf`` function accepted by ``run_watchdog`` (exit code 6)."""
+
+        def on_deaf() -> None:
+            self.report(client, EXIT_DEAF, RuntimeError("client deaf"))
+
+        return on_deaf
+
+    def watch_loop(self, task: asyncio.Task[Any], client: Any, name: str) -> None:
+        """Watch a task that must never end: an exception or an early return is fatal."""
+
+        def _done(finished: asyncio.Task[Any]) -> None:
+            if finished.cancelled():
+                return
+            exc = finished.exception()
+            if exc is not None:
+                log.error(
+                    "task failed name=%s exc_type=%s frames=%s",
+                    name,
+                    type(exc).__name__,
+                    _frames(exc),
+                )
+                self.report(client, EXIT_WORKER_FAILED, exc)
+            elif not self.draining:
+                log.error("task ended unexpectedly name=%s", name)
+                self.report(client, EXIT_WORKER_FAILED, RuntimeError(f"{name} task returned"))
+
+        task.add_done_callback(_done)
 
     def _finished(self, task: asyncio.Future[Any]) -> None:
         self._tasks.discard(task)
@@ -129,53 +197,137 @@ class _WorkerWatch:
             task.exception()  # mark retrieved; a failing disconnect must not log twice
 
 
+@dataclass
+class _Pipeline:
+    """The resources :func:`_drain` stops. Every field is ``None`` until it is created."""
+
+    worker: asyncio.Task[Any] | None = None
+    queue: asyncio.Queue | None = None
+    purge: asyncio.Task[Any] | None = None
+    spool: Spool | None = None
+    notifier: asyncio.Task[Any] | None = None
+    notifier_stop: asyncio.Event | None = None
+    wake: asyncio.Event | None = None
+    silence: asyncio.Task[Any] | None = None
+    digest: asyncio.Task[Any] | None = None
+    watchdog: asyncio.Task[Any] | None = None
+    startup: asyncio.Task[Any] | None = None
+    sender: Any = None
+    watch: _FatalWatch | None = None
+
+
 def _step_failed(step: str, exc: BaseException) -> None:
     """Log one failed shutdown step by name and exception type only (no value, no text)."""
     log.error("shutdown step failed step=%s exc_type=%s", step, type(exc).__name__)
 
 
-async def _drain(
-    worker: asyncio.Task[Any] | None,
-    queue: asyncio.Queue | None,
-    purge: asyncio.Task[Any] | None,
-    spool: Spool | None,
-    conn: aiosqlite.Connection,
-) -> None:
-    """Stop the pipeline in order: worker, purge task, spool, connection (D-42, D-39).
-
-    Runs from a ``finally`` and may therefore start with only part of the pipeline built:
-    every resource but ``conn`` is optional and its step runs only when it exists. Each step
-    is isolated, so a failing step is logged and never skips a later one or replaces the
-    exception already propagating.
-    """
-    if worker is not None and queue is not None:
-        # The worker's own failure was already reported by the done-callback, so an Exception
-        # from it is swallowed here.
-        with contextlib.suppress(Exception):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.exception()  # mark the exception retrieved
-            else:
-                # Queued after everything the handlers enqueued, so each earlier item is
-                # committed before the worker returns.
-                queue.put_nowait(WORKER_STOP)
-                await worker
-    if purge is not None:
-        try:
-            purge.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await purge
-        except Exception as exc:  # noqa: BLE001 - one failed step never skips the next
-            _step_failed("purge", exc)
-    if spool is not None:
-        try:
-            spool.close()
-        except Exception as exc:  # noqa: BLE001
-            _step_failed("spool", exc)
+async def _run_step(name: str, work: Callable[[], Awaitable[Any]]) -> None:
+    """Run one shutdown step; a failure is logged by name and class and never propagates."""
     try:
-        await conn.close()
-    except Exception as exc:  # noqa: BLE001
-        _step_failed("connection", exc)
+        await work()
+    except Exception as exc:  # noqa: BLE001 - one failed step never skips the next
+        _step_failed(name, exc)
+
+
+async def _cancel_task(task: asyncio.Task[Any], *, reported: bool = False) -> None:
+    """Cancel ``task`` and wait for it.
+
+    ``reported`` is for tasks a done-callback already reported: an exception such as theirs
+    is retrieved silently instead of being logged a second time as a failed step.
+    """
+    if reported and task.done():
+        if not task.cancelled():
+            task.exception()  # mark retrieved
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def _stop_notifier(pipe: _Pipeline) -> None:
+    """Let the notifier finish its in-flight send and mark, bounded by the stop timeout (D-97)."""
+    task = pipe.notifier
+    if task is None:
+        return
+    if pipe.notifier_stop is not None:
+        pipe.notifier_stop.set()
+    if pipe.wake is not None:
+        pipe.wake.set()
+    if task.done():
+        if not task.cancelled():
+            task.exception()  # mark retrieved; the watch already reported it
+        return
+    try:
+        # An Exception from the notifier itself was already reported by the watch.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(task, NOTIFIER_STOP_TIMEOUT_S)
+    finally:
+        if not task.done():
+            task.cancel()
+    if task.cancelled():
+        # wait_for timed out and cancelled the task; its unmarked lead stays pending (R-04-01).
+        log.warning("notifier did not stop in time; cancelled")
+
+
+async def _stop_worker(pipe: _Pipeline) -> None:
+    worker, queue = pipe.worker, pipe.queue
+    if worker is None or queue is None:
+        return
+    # The worker's own failure was already reported by the done-callback, so an Exception
+    # from it is swallowed here.
+    with contextlib.suppress(Exception):
+        if worker.done():
+            if not worker.cancelled():
+                worker.exception()  # mark the exception retrieved
+        else:
+            # Queued after everything the handlers enqueued, so each earlier item is
+            # committed before the worker returns.
+            queue.put_nowait(WORKER_STOP)
+            await worker
+
+
+def _sync(func: Callable[[], Any]) -> Callable[[], Awaitable[None]]:
+    """Wrap a plain callable as the awaitable ``_run_step`` expects."""
+
+    async def work() -> None:
+        func()
+
+    return work
+
+
+async def _drain(pipe: _Pipeline, conn: aiosqlite.Connection) -> None:
+    """Stop the pipeline in the confirmed order (D-97, D-110).
+
+    Order: watchdog, digest, silence, startup notice, notifier (after its in-flight send and
+    mark), worker, purge, spool, connection; the Bot API session closes last, in its own
+    ``finally``. Runs from a ``finally`` and may therefore start with only part of the pipeline
+    built: every resource but ``conn`` is optional and its step is skipped when it is missing.
+    Each step is isolated, so a failing step is logged and never skips a later one or replaces
+    the exception already propagating.
+    """
+    if pipe.watch is not None:
+        pipe.watch.draining = True
+    try:
+        if pipe.watchdog is not None:
+            await _run_step("watchdog", lambda: _cancel_task(pipe.watchdog, reported=True))
+        if pipe.digest is not None:
+            await _run_step("digest", lambda: _cancel_task(pipe.digest, reported=True))
+        if pipe.silence is not None:
+            await _run_step("silence", lambda: _cancel_task(pipe.silence, reported=True))
+        if pipe.startup is not None:
+            await _run_step("startup", lambda: _cancel_task(pipe.startup))
+        if pipe.notifier is not None:
+            await _run_step("notifier", lambda: _stop_notifier(pipe))
+        if pipe.worker is not None:
+            await _run_step("worker", lambda: _stop_worker(pipe))
+        if pipe.purge is not None:
+            await _run_step("purge", lambda: _cancel_task(pipe.purge))
+        if pipe.spool is not None:
+            await _run_step("spool", _sync(pipe.spool.close))
+        await _run_step("connection", conn.close)
+    finally:
+        if pipe.sender is not None:
+            await _run_step("sender", pipe.sender.aclose)
 
 
 async def _serve(
@@ -184,7 +336,7 @@ async def _serve(
     allowlist: dict[int, Chat],
     queue: asyncio.Queue,
     spool: Spool,
-    watch: _WorkerWatch,
+    watch: _FatalWatch,
     *,
     install_signal_handlers: bool,
 ) -> int:
@@ -242,11 +394,9 @@ async def run_service(
 
     conn = await open_writer(settings.db_path)
     # Bound before anything can fail, so the drain below never meets an unbound name.
-    queue: asyncio.Queue | None = None
-    worker: asyncio.Task[Any] | None = None
-    purge: asyncio.Task[Any] | None = None
-    spool: Spool | None = None
-    watch = _WorkerWatch()
+    pipe = _Pipeline()
+    watch = _FatalWatch()
+    pipe.watch = watch
     code = EXIT_OK
     try:
         allowlist = await load_allowlist(conn)
@@ -256,18 +406,22 @@ async def run_service(
         loader = make_sqlite_loader(settings.db_path, settings)
         engine = Engine(loader, await loader(), max_text_len=settings.rules_max_text_len)
         lock = asyncio.Lock()
-        queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue()
+        pipe.queue = queue
         spool = Spool(settings.spool_path)
+        pipe.spool = spool
         # Recovered items go in first, so they precede every live item.
         for item in spool.recover():
             queue.put_nowait(item)
         # The worker and the purge task exist before the client connects: the first live
         # message finds a consumer already running.
-        worker = asyncio.create_task(run_worker(conn, engine, queue, settings, lock, spool=spool))
-        purge = asyncio.create_task(run_purge(conn, settings, lock))
+        pipe.worker = asyncio.create_task(
+            run_worker(conn, engine, queue, settings, lock, spool=spool)
+        )
+        pipe.purge = asyncio.create_task(run_purge(conn, settings, lock))
 
         client = client_factory(settings)
-        watch_worker(worker, watch.callback(client))
+        watch_worker(pipe.worker, watch.callback(client))
         code = await _serve(
             client,
             settings,
@@ -278,10 +432,10 @@ async def run_service(
             install_signal_handlers=install_signal_handlers,
         )
     finally:
-        await _drain(worker, queue, purge, spool, conn)
+        await _drain(pipe, conn)
 
-    if watch.failure is not None and code == EXIT_OK:
-        return EXIT_WORKER_FAILED
+    if watch.exit_code is not None and code == EXIT_OK:
+        return watch.exit_code
     return code
 
 

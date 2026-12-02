@@ -841,3 +841,138 @@ async def test_request_stop_handles_future_returning_disconnect(monkeypatch):
     # actually registered.
     monkeypatch.setattr(loop, "remove_signal_handler", lambda sig: None)
     remove()
+
+
+# --- the generalized fatal-task watch and the ordered drain (D-97) -----------------------
+
+
+class _DisconnectCounter:
+    """The smallest client the fatal watch needs: counts disconnect calls."""
+
+    def __init__(self) -> None:
+        self.disconnect_calls = 0
+
+    async def disconnect(self) -> None:
+        self.disconnect_calls += 1
+
+
+async def _settle() -> None:
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_first_fatal_reason_wins():
+    watch = main_module._FatalWatch()
+    client = _DisconnectCounter()
+    first = RuntimeError("first")
+
+    watch.report(client, main_module.EXIT_WORKER_FAILED, first)
+    watch.report(client, main_module.EXIT_DEAF, ValueError("second"))
+    await _settle()
+
+    assert watch.exit_code == main_module.EXIT_WORKER_FAILED
+    assert watch.failure is first
+    assert client.disconnect_calls == 1
+
+
+async def test_watch_loop_reports_exit_5_for_an_exception_and_for_an_unexpected_return(
+    caplog,
+):
+    caplog.set_level(logging.INFO, logger="shaitan")
+
+    async def raises() -> None:
+        raise RuntimeError("secret-detail")
+
+    async def returns() -> None:
+        return None
+
+    for name, body in (("notifier", raises), ("digest", returns)):
+        watch = main_module._FatalWatch()
+        client = _DisconnectCounter()
+        task = asyncio.create_task(body())
+        watch.watch_loop(task, client, name)
+        await _settle()
+
+        assert watch.exit_code == main_module.EXIT_WORKER_FAILED == 5, name
+        assert client.disconnect_calls == 1, name
+
+    assert "task failed name=notifier exc_type=RuntimeError" in caplog.text
+    assert "task ended unexpectedly name=digest" in caplog.text
+    assert "secret-detail" not in caplog.text
+
+
+async def test_watch_loop_ignores_cancellation_and_a_return_while_draining():
+    watch = main_module._FatalWatch()
+    client = _DisconnectCounter()
+
+    sleeper = asyncio.create_task(asyncio.sleep(3600))
+    watch.watch_loop(sleeper, client, "silence")
+    sleeper.cancel()
+    await _settle()
+
+    async def returns() -> None:
+        return None
+
+    watch.draining = True
+    finisher = asyncio.create_task(returns())
+    watch.watch_loop(finisher, client, "digest")
+    await _settle()
+
+    assert watch.exit_code is None
+    assert watch.failure is None
+    assert client.disconnect_calls == 0
+
+
+async def test_deaf_callback_reports_exit_6_and_disconnects_the_client():
+    watch = main_module._FatalWatch()
+    client = _DisconnectCounter()
+
+    watch.deaf_callback(client)()
+    await _settle()
+
+    assert watch.exit_code == main_module.EXIT_DEAF == 6
+    assert isinstance(watch.failure, RuntimeError)
+    assert client.disconnect_calls == 1
+
+
+async def test_drain_closes_the_sender_last_even_when_an_earlier_step_fails(
+    settings_factory, caplog
+):
+    settings = settings_factory()
+    caplog.set_level(logging.INFO, logger="shaitan")
+    conn = await main_module.open_writer(settings.db_path)
+    seen: dict[str, Any] = {}
+
+    class BrokenSpool:
+        def close(self) -> None:
+            raise OSError("secret-spool-detail")
+
+    class RecordingSender:
+        async def aclose(self) -> None:
+            try:
+                await conn.execute("SELECT 1")
+            except ValueError:
+                seen["connection_closed_first"] = True
+            else:
+                seen["connection_closed_first"] = False
+
+    pipe = main_module._Pipeline(spool=BrokenSpool(), sender=RecordingSender())
+
+    await main_module._drain(pipe, conn)
+
+    assert seen == {"connection_closed_first": True}
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["shutdown step failed step=spool exc_type=OSError"]
+    assert "secret-spool-detail" not in caplog.text
+
+
+async def test_drain_skips_every_step_whose_resource_is_none(settings_factory, caplog):
+    settings = settings_factory()
+    caplog.set_level(logging.INFO, logger="shaitan")
+    conn = await main_module.open_writer(settings.db_path)
+    pipe = main_module._Pipeline()
+
+    await main_module._drain(pipe, conn)
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    await _assert_closed(conn)
