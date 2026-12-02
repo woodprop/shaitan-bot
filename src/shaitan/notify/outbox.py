@@ -27,7 +27,7 @@ import asyncio
 import logging
 import random
 import traceback
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
@@ -381,6 +381,29 @@ async def _commit_mark(
     return False
 
 
+async def _probe_destinations(sender: Sender, settings: Any, state: NotifierState) -> bool:
+    """Check the token and every destination read-only; resume delivery when they answer (D-100).
+
+    Never sends a card. A failed probe is logged once at WARNING with the error class and keeps
+    the pause; the CRITICAL record of the episode is not repeated (D-65).
+    """
+    chat_ids = list(
+        dict.fromkeys([settings.notify_leads_chat_id, settings.effective_admin_chat_id])
+    )
+    try:
+        await sender.probe(chat_ids)
+    except Exception as exc:  # noqa: BLE001 - any probe failure keeps the pause
+        error = getattr(exc, "reason", None) or type(exc).__name__
+        logger.warning(
+            "destination probe failed chat_id=%s error=%s", settings.notify_leads_chat_id, error
+        )
+        return False
+    state.paused = False
+    state.critical_logged = False
+    logger.info("destination recovered chat_id=%s", settings.notify_leads_chat_id)
+    return True
+
+
 async def notify_pass(
     conn: aiosqlite.Connection,
     lock: asyncio.Lock,
@@ -401,6 +424,8 @@ async def notify_pass(
     """
     clock_fn = now if now is not None else clock.now_utc
     sent = 0
+    if state.paused and not await _probe_destinations(sender, settings, state):
+        return PassResult(0, float(settings.notify_backoff_max_s), True)
     while True:
         batch = await fetch_pending(conn, lock, _BATCH_LIMIT)
         if not batch:
@@ -491,6 +516,21 @@ async def notify_once(
     return result.sent
 
 
+async def _race(
+    first: Awaitable[object], stop: asyncio.Event | None, timeout: float | None = None
+) -> None:
+    """Wait for ``first``, for ``stop`` or for ``timeout`` seconds, whichever comes first."""
+    tasks: list[asyncio.Future[object]] = [asyncio.ensure_future(first)]
+    if stop is not None:
+        tasks.append(asyncio.ensure_future(stop.wait()))
+    try:
+        await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def run_notifier(
     conn: aiosqlite.Connection,
     lock: asyncio.Lock,
@@ -498,24 +538,38 @@ async def run_notifier(
     settings: Any,
     wake: asyncio.Event,
     *,
+    stop: asyncio.Event | None = None,
     now: Callable[[], datetime] | None = None,
     tz: tzinfo = UTC,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    rand: Callable[[], float] = random.random,
 ) -> None:
-    """Run :func:`notify_once` on every wake and at least every ``notify_poll_interval_s``.
+    """Deliver cards until ``stop`` is set (D-71, D-86).
 
-    ``wake`` is cleared before each pass, so a set that lands during a pass triggers the
-    next one immediately. A failing pass is logged (type and frames only) and the loop
-    continues; cancellation is never caught.
+    ``wake`` is cleared before each pass, so a set that lands during a pass triggers the next
+    one immediately. When a pass returns a wait (a backoff, a 429 or a destination pause) the
+    loop sleeps it out and deliberately ignores ``wake``, so a new lead never cuts a wait
+    short; otherwise it waits on ``wake``, ``stop`` or ``notify_poll_interval_s``. Setting
+    ``stop`` ends the loop after the pass in flight: a send on the wire completes and is
+    marked. A failing pass is logged (type and frames only, never the exception text) and the
+    loop waits one poll interval; cancellation is never caught.
     """
-    while True:
+    state = NotifierState()
+    poll_s = float(settings.notify_poll_interval_s)
+    while stop is None or not stop.is_set():
         wake.clear()
+        wait_s: float | None
         try:
-            await notify_once(conn, lock, sender, settings, now=now, tz=tz)
+            result = await notify_pass(
+                conn, lock, sender, settings, state, now=now, tz=tz, rand=rand, stop=stop
+            )
+            wait_s = result.wait_s
         except Exception as exc:  # noqa: BLE001 - a failed pass is retried, never fatal
             logger.error(
                 "notifier pass failed exc_type=%s frames=%s", type(exc).__name__, _frames(exc)
             )
-        try:
-            await asyncio.wait_for(wake.wait(), timeout=settings.notify_poll_interval_s)
-        except TimeoutError:
-            pass
+            wait_s = poll_s
+        if wait_s is not None:
+            await _race(sleep(wait_s), stop)
+        else:
+            await _race(wake.wait(), stop, timeout=poll_s)
