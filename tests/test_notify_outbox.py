@@ -12,8 +12,9 @@ import asyncio
 from datetime import timedelta
 
 import pytest
-from lead_support import fetch_all
+from lead_support import build_engine, fetch_all, make_item
 from notify_support import (
+    LEADS_CHAT,
     TEST_BOT_TOKEN,
     FakeClock,
     FakeSender,
@@ -22,15 +23,26 @@ from notify_support import (
     seed_pending_lead,
 )
 
+from shaitan.lead import worker
 from shaitan.lead.clock import format_ts
+from shaitan.lead.items import WORKER_STOP
 from shaitan.notify import outbox
 from shaitan.notify.card import LABEL_DUPLICATE, LABEL_LATE, utf16_len
 from shaitan.notify.errors import (
+    DestinationError,
     PermanentSendError,
     RetryAfter,
     TransientSendError,
 )
-from shaitan.notify.outbox import NotifierState, PassResult, notify_pass
+from shaitan.notify.outbox import (
+    NotifierState,
+    PassResult,
+    count_pending,
+    mark_card_sent,
+    mark_failed,
+    notify_pass,
+    run_notifier,
+)
 from shaitan.notify.pacing import backoff_delay
 
 _STATE_ROW = (
@@ -490,3 +502,376 @@ async def test_stop_set_during_a_send_lets_it_finish_and_skips_the_next_lead(
     assert result.sent == 1
     assert len(sender.calls) == 1
     assert await fetch_all(conn, _STATE_ROW) == [(1, 1, None, 0, 0), (0, 0, None, 0, 0)]
+
+
+# --- destination pause, probing, restart, ingest independence, the loop (Task 2) -------------
+
+_ADMIN_CHAT = -1005550000001
+_PENDING_COUNT = "SELECT COUNT(*) FROM leads WHERE tg_notified_at IS NULL AND tg_failed_at IS NULL"
+
+
+def _criticals(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == "CRITICAL"]
+
+
+async def _wait_until(predicate, timeout: float = 5.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not await predicate():
+            await asyncio.sleep(0.01)
+
+
+async def test_destination_error_pauses_logs_critical_once_and_fails_no_lead(
+    notify_db, tmp_path, caplog
+):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path)
+    clock = FakeClock()
+    sender = FakeSender([DestinationError("chat_not_found")])
+    state = NotifierState()
+    await seed_pending_lead(conn, niche_id, 1)
+    caplog.set_level("INFO", logger="shaitan.notify.outbox")
+
+    result = await _pass(conn, lock, sender, settings, state, clock)
+
+    assert result == PassResult(0, float(settings.notify_backoff_max_s), True)
+    assert state.paused
+    assert len(_criticals(caplog)) == 1
+    assert "chat_not_found" in _criticals(caplog)[0]
+    assert await fetch_all(conn, _STATE_ROW) == [(0, 1, "chat_not_found", 0, 0)]
+
+
+async def test_destination_migration_target_is_logged_for_the_operator(
+    notify_db, tmp_path, caplog
+):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path)
+    clock = FakeClock()
+    sender = FakeSender([DestinationError("migrated", migrate_to=-1009990000001)])
+    await seed_pending_lead(conn, niche_id, 1)
+    caplog.set_level("INFO", logger="shaitan.notify.outbox")
+
+    await _pass(conn, lock, sender, settings, NotifierState(), clock)
+
+    assert "migrate_to=-1009990000001" in _criticals(caplog)[0]
+    assert await fetch_all(conn, "SELECT tg_failed_at FROM leads") == [(None,)]
+
+
+async def test_paused_notifier_probes_read_only_and_sends_no_card(notify_db, tmp_path):
+    conn, niche_id, lock = notify_db
+    clock = FakeClock()
+    sender = FakeSender()
+    sender.probe_outcomes = [DestinationError("chat_not_found"), DestinationError("chat_not_found")]
+    await seed_pending_lead(conn, niche_id, 1)
+
+    with_admin = make_settings(tmp_path, notify_admin_chat_id=_ADMIN_CHAT)
+    first = await _pass(conn, lock, sender, with_admin, NotifierState(paused=True), clock)
+    same_chat = make_settings(tmp_path)
+    second = await _pass(conn, lock, sender, same_chat, NotifierState(paused=True), clock)
+
+    expected = PassResult(0, float(with_admin.notify_backoff_max_s), True)
+    assert first == second == expected
+    assert sender.probe_calls == [(LEADS_CHAT, _ADMIN_CHAT), (LEADS_CHAT,)]
+    assert sender.calls == []
+
+
+async def test_failed_probe_keeps_the_pause_without_a_second_critical(
+    notify_db, tmp_path, caplog
+):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path)
+    clock = FakeClock()
+    sender = FakeSender([DestinationError("chat_not_found")])
+    sender.probe_outcomes = [DestinationError("chat_not_found")] * 2
+    state = NotifierState()
+    await seed_pending_lead(conn, niche_id, 1)
+    caplog.set_level("INFO", logger="shaitan.notify.outbox")
+
+    results = [await _pass(conn, lock, sender, settings, state, clock) for _ in range(3)]
+
+    assert all(r == PassResult(0, float(settings.notify_backoff_max_s), True) for r in results)
+    assert len(sender.probe_calls) == 2
+    assert len(sender.calls) == 1
+    assert len(_criticals(caplog)) == 1
+    assert state.paused
+    assert state.critical_logged
+    assert await fetch_all(conn, _STATE_ROW) == [(0, 1, "chat_not_found", 0, 0)]
+
+
+async def test_successful_probe_resumes_and_delivers_in_order(notify_db, tmp_path, caplog):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path)
+    clock = FakeClock()
+    sender = FakeSender()
+    state = NotifierState(paused=True, critical_logged=True)
+    await seed_pending_lead(conn, niche_id, 2)
+    await seed_pending_lead(conn, niche_id, 1)
+    caplog.set_level("INFO", logger="shaitan.notify.outbox")
+
+    result = await _pass(conn, lock, sender, settings, state, clock)
+
+    assert result == PassResult(2, None, False)
+    assert not state.paused
+    assert not state.critical_logged
+    assert sender.probe_calls == [(LEADS_CHAT,)]
+    assert "000000000001" in sender.calls[0].text
+    assert "000000000002" in sender.calls[1].text
+    recovered = [r for r in caplog.records if "destination recovered" in r.getMessage()]
+    assert len(recovered) == 1
+    assert recovered[0].levelname == "INFO"
+
+
+async def test_transient_probe_failure_keeps_the_pause(notify_db, tmp_path):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path)
+    clock = FakeClock()
+    sender = FakeSender()
+    sender.probe_outcomes = [TransientSendError("network")]
+    state = NotifierState(paused=True)
+    await seed_pending_lead(conn, niche_id, 1)
+
+    result = await _pass(conn, lock, sender, settings, state, clock)
+
+    assert result == PassResult(0, float(settings.notify_backoff_max_s), True)
+    assert state.paused
+    assert sender.calls == []
+    assert await fetch_all(conn, _PENDING_COUNT) == [(1,)]
+
+
+async def test_ingest_keeps_committing_while_the_notifier_is_paused(notify_db, tmp_path):
+    conn, _, lock = notify_db
+    settings = make_settings(tmp_path)
+    engine = await build_engine(tmp_path / "shaitan.db", settings)
+    sender = FakeSender([DestinationError("chat_not_found")])
+    sender.probe_outcomes = [DestinationError("chat_not_found")] * 50
+    wake = asyncio.Event()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    notifier = asyncio.create_task(run_notifier(conn, lock, sender, settings, wake))
+    try:
+        worker_task = asyncio.create_task(
+            worker.run_worker(conn, engine, queue, settings, lock, wake=wake)
+        )
+        for n in range(1, 6):
+            queue.put_nowait(make_item(message_id=n, sender_id=100 + n))
+        queue.put_nowait(WORKER_STOP)
+        await asyncio.wait_for(worker_task, 5)
+
+        async def attempted() -> bool:
+            return bool(sender.calls)
+
+        await _wait_until(attempted)
+
+        assert await fetch_all(conn, "SELECT COUNT(*) FROM leads") == [(5,)]
+        assert await fetch_all(conn, _PENDING_COUNT) == [(5,)]
+        assert await fetch_all(
+            conn, "SELECT COUNT(*) FROM leads WHERE tg_failed_at IS NOT NULL"
+        ) == [(0,)]
+    finally:
+        notifier.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await notifier
+
+
+async def test_every_accumulated_lead_is_delivered_exactly_once_after_recovery(
+    notify_db, tmp_path
+):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path)
+    clock = FakeClock()
+    sender = FakeSender([DestinationError("chat_not_found")])
+    state = NotifierState()
+    for n in range(1, 6):
+        await seed_pending_lead(conn, niche_id, n)
+
+    down = await _pass(conn, lock, sender, settings, state, clock)
+    recovered = await _pass(conn, lock, sender, settings, state, clock)
+
+    assert down.paused
+    assert recovered == PassResult(5, None, False)
+    # One refused call for lead 1, then five cards, in order, each lead exactly once.
+    delivered = sender.calls[1:]
+    assert [f"{n:012d}" in c.text for n, c in enumerate(delivered, start=1)] == [True] * 5
+    assert len(sender.calls) == 6
+    assert await fetch_all(conn, _PENDING_COUNT) == [(0,)]
+    assert await fetch_all(conn, "SELECT tg_notify_attempts FROM leads ORDER BY lead_id") == [
+        (2,),
+        (1,),
+        (1,),
+        (1,),
+        (1,),
+    ]
+
+    again = await _pass(conn, lock, sender, settings, NotifierState(), clock)
+
+    assert again == PassResult(0, None, False)
+    assert len(sender.calls) == 6
+
+
+async def test_restart_does_not_resend_delivered_leads(notify_db, tmp_path):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path)
+    clock = FakeClock()
+    first_run = FakeSender()
+    await seed_pending_lead(conn, niche_id, 1)
+    await seed_pending_lead(conn, niche_id, 2)
+
+    await _pass(conn, lock, first_run, settings, NotifierState(), clock)
+    after_restart = FakeSender()
+    result = await _pass(conn, lock, after_restart, settings, NotifierState(), clock)
+
+    assert len(first_run.calls) == 2
+    assert result == PassResult(0, None, False)
+    assert after_restart.calls == []
+
+
+async def test_restart_resends_an_ambiguous_lead_once_with_the_duplicate_line(
+    notify_db, tmp_path
+):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path)
+    clock = FakeClock()
+    before = FakeSender([TransientSendError("timeout", ambiguous=True)])
+    await seed_pending_lead(conn, niche_id, 1)
+
+    await _pass(conn, lock, before, settings, NotifierState(), clock)
+    after = FakeSender()
+    await _pass(conn, lock, after, settings, NotifierState(), clock)
+    again = FakeSender()
+    await _pass(conn, lock, again, settings, NotifierState(), clock)
+
+    assert LABEL_DUPLICATE not in before.calls[0].text
+    assert len(after.calls) == 1
+    assert LABEL_DUPLICATE in after.calls[0].text
+    assert again.calls == []
+
+
+async def test_run_notifier_backoff_is_not_cut_short_by_wake(notify_db, tmp_path):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path, notify_poll_interval_s=3600)
+    sender = FakeSender([TransientSendError("network", ambiguous=True)])
+    wake = asyncio.Event()
+    stop = asyncio.Event()
+    release = asyncio.Event()
+    slept: list[float] = []
+
+    async def gated_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        await release.wait()
+
+    await seed_pending_lead(conn, niche_id, 1)
+    task = asyncio.create_task(
+        run_notifier(conn, lock, sender, settings, wake, stop=stop, sleep=gated_sleep, rand=_half)
+    )
+    try:
+        async with asyncio.timeout(5):
+            while not slept:
+                await asyncio.sleep(0.01)
+        for _ in range(5):
+            wake.set()
+            await asyncio.sleep(0.01)
+
+        assert slept == [backoff_delay(1, base_s=2.0, cap_s=300.0, rand=0.5)]
+        assert len(sender.calls) == 1  # the wake did not start another pass
+
+        release.set()
+
+        async def delivered() -> bool:
+            return await fetch_all(conn, _PENDING_COUNT) == [(0,)]
+
+        await _wait_until(delivered)
+        stop.set()
+        await asyncio.wait_for(task, 5)
+    finally:
+        if not task.done():
+            task.cancel()
+
+    assert len(sender.calls) == 2
+    assert slept == [backoff_delay(1, base_s=2.0, cap_s=300.0, rand=0.5)]
+
+
+async def test_run_notifier_stops_after_the_in_flight_pass(notify_db, tmp_path):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path, notify_poll_interval_s=3600)
+    wake = asyncio.Event()
+    stop = asyncio.Event()
+
+    class StopOnSend(FakeSender):
+        async def send_text(self, *args, **kwargs):
+            stop.set()
+            return await super().send_text(*args, **kwargs)
+
+    sender = StopOnSend()
+    await seed_pending_lead(conn, niche_id, 1)
+    await seed_pending_lead(conn, niche_id, 2)
+
+    await asyncio.wait_for(run_notifier(conn, lock, sender, settings, wake, stop=stop), timeout=5)
+
+    assert len(sender.calls) == 1
+    assert await fetch_all(conn, _STATE_ROW) == [(1, 1, None, 0, 0), (0, 0, None, 0, 0)]
+
+
+async def test_run_notifier_survives_an_unexpected_pass_exception_and_logs_frames_only(
+    notify_db, tmp_path, monkeypatch, caplog
+):
+    conn, niche_id, lock = notify_db
+    settings = make_settings(tmp_path, notify_poll_interval_s=3600)
+    clock = FakeClock()
+    sender = FakeSender()
+    wake = asyncio.Event()
+    stop = asyncio.Event()
+    real = outbox.notify_pass
+    calls = {"n": 0}
+
+    async def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("SECRET-PASS-TEXT")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(outbox, "notify_pass", flaky)
+    await seed_pending_lead(conn, niche_id, 1)
+    caplog.set_level("INFO", logger="shaitan.notify.outbox")
+    task = asyncio.create_task(
+        run_notifier(conn, lock, sender, settings, wake, stop=stop, sleep=clock.sleep)
+    )
+    try:
+
+        async def delivered() -> bool:
+            return await fetch_all(conn, _PENDING_COUNT) == [(0,)]
+
+        await _wait_until(delivered)
+        stop.set()
+        await asyncio.wait_for(task, 5)
+    finally:
+        if not task.done():
+            task.cancel()
+
+    assert clock.sleeps == [3600]  # one poll interval after the failed pass
+    assert "exc_type=RuntimeError" in caplog.text
+    assert "frames=" in caplog.text
+    assert "SECRET-PASS-TEXT" not in caplog.text
+    assert len(sender.calls) == 1
+
+
+async def test_count_pending(notify_db, tmp_path):
+    conn, niche_id, lock = notify_db
+    for n in (1, 2, 3):
+        await seed_pending_lead(conn, niche_id, n)
+
+    assert await count_pending(conn, lock) == 3
+
+    async with lock:
+        await mark_card_sent(
+            conn,
+            "01938e6a-0000-7000-8000-000000000001",
+            sent_at="2026-11-30T12:00:00.000Z",
+            message_id=1,
+        )
+        await mark_failed(
+            conn,
+            "01938e6a-0000-7000-8000-000000000002",
+            error="bad_request",
+            failed_at="2026-11-30T12:00:00.000Z",
+        )
+
+    assert await count_pending(conn, lock) == 1
