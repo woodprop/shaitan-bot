@@ -540,3 +540,76 @@ def test_checker_detects_a_missing_call():
     bad = "async def run_service(settings, *, client_factory):\n    client_factory(settings)\n"
     problem = call_order_problem(bad, "run_service", "run_purge", "client_factory")
     assert problem is not None and "never calls run_purge" in problem
+
+
+# --- the watchdog's Raw stamp handler is as inert as the ingest handlers (D-88, D-103) -------
+
+WATCHDOG_PY = PACKAGE_DIR / "notify" / "watchdog.py"
+
+
+def _raw_handler():
+    handler = find_function(_parse(WATCHDOG_PY), "on_raw")
+    assert handler is not None, "on_raw must be an async def inside make_raw_stamp in watchdog.py"
+    return handler
+
+
+def called_names(func: ast.AST) -> list[str]:
+    """The callee name of every call inside ``func``."""
+    return [
+        name
+        for node in ast.walk(func)
+        if isinstance(node, ast.Call) and (name := _call_name(node)) is not None
+    ]
+
+
+def _raw_builder_calls(tree: ast.AST) -> list[ast.Call]:
+    return [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _call_name(n) == "Raw"]
+
+
+def test_raw_stamp_handler_has_no_await():
+    assert await_hits(_raw_handler()) == []
+
+
+def test_raw_stamp_handler_makes_no_network_or_sql_call():
+    handler = _raw_handler()
+
+    assert called_name_hits(handler, NETWORK_CALL_NAMES | SQL_CALL_NAMES) == []
+    # The only call the handler may make is the injected clock: one assignment, nothing else.
+    assert called_names(handler) == ["clock"]
+
+
+def test_register_watchdog_attaches_one_bare_raw_builder():
+    func = find_function(_parse(WATCHDOG_PY), "register_watchdog", ast.FunctionDef)
+    assert func is not None, "register_watchdog not found in watchdog.py"
+
+    add_calls = [
+        n
+        for n in ast.walk(func)
+        if isinstance(n, ast.Call) and _call_name(n) == "add_event_handler"
+    ]
+    assert len(add_calls) == 1, "register_watchdog must call add_event_handler exactly once"
+    assert len(add_calls[0].args) == 2, "add_event_handler takes exactly (handler, builder)"
+    assert add_calls[0].keywords == [], "add_event_handler must pass no keyword arguments"
+
+    builders = _raw_builder_calls(func)
+    assert len(builders) == 1, "register_watchdog must build exactly one events.Raw()"
+    assert builders[0].args == [] and builders[0].keywords == [], "events.Raw() must be bare"
+
+
+def test_ingest_module_registers_no_raw_handler():
+    assert _raw_builder_calls(_parse(INGEST_PY)) == []
+
+
+def test_checker_flags_a_raw_handler_that_awaits_or_calls_out():
+    tree = ast.parse(
+        "def make_raw_stamp(state, clock):\n"
+        "    async def on_raw(update):\n"
+        "        await queue.put(update)\n"
+        "        state.last = clock()\n"
+        "        client.get_me()\n"
+    )
+    handler = find_function(tree, "on_raw")
+
+    assert {kind for _line, kind in await_hits(handler)} == {"Await"}
+    assert called_names(handler) != ["clock"]
+    assert called_name_hits(handler, NETWORK_CALL_NAMES) != []
