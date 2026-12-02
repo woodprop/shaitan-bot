@@ -303,6 +303,22 @@ async def add_chat(
     await conn.commit()
 
 
+async def set_chat_silence(
+    conn: aiosqlite.Connection, chat_id: int, threshold_s: int | None
+) -> bool:
+    """Set a chat's silence threshold in seconds (0 = never alert, ``None`` = default).
+
+    Returns whether a chat matched. Re-adding the chat later keeps the value, because
+    :func:`add_chat` only rewrites the title and username (D-98, D-104).
+    """
+    cur = await conn.execute(
+        "UPDATE chats SET silence_threshold_s = ? WHERE id = ?", (threshold_s, chat_id)
+    )
+    matched = cur.rowcount > 0
+    await conn.commit()
+    return matched
+
+
 async def list_chats(conn: aiosqlite.Connection) -> list[Chat]:
     async with conn.execute(
         "SELECT id, title, username, added_at, silence_threshold_s FROM chats ORDER BY id"
