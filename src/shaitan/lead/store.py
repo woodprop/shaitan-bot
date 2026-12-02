@@ -240,23 +240,86 @@ _UPSERT_HEARTBEAT = (
 )
 
 
+_UPSERT_COUNT = (
+    "INSERT INTO chat_message_counts (chat_id, hour_utc, messages) VALUES (?, ?, 1) "
+    "ON CONFLICT(chat_id, hour_utc) DO UPDATE SET messages = messages + 1"
+)
+
+
 async def upsert_heartbeat(
     conn: aiosqlite.Connection,
     chat_id: int,
     last_message_at: str,
     last_message_id: int | None,
+    *,
+    count_hour: str | None = None,
 ) -> None:
     """Record the latest message seen in ``chat_id`` in its own ``BEGIN IMMEDIATE`` transaction.
 
-    Inserts the row or replaces ``last_message_at`` and ``last_message_id``. Separate from
-    the accept gate so a replay rollback never undoes it (D-47). The caller holds the write
-    lock. A chat missing from ``chats`` raises ``sqlite3.IntegrityError`` after rollback.
+    Inserts the row or replaces ``last_message_at`` and ``last_message_id``. With
+    ``count_hour`` (the first 13 characters of the UTC receipt stamp, ``YYYY-MM-DDTHH``) the
+    same transaction also adds one to the ``chat_message_counts`` row of that chat and hour,
+    so the heartbeat and the hourly count commit together or not at all (D-80, D-99). Separate
+    from the accept gate so a replay rollback never undoes it (D-47). The caller holds the
+    write lock. A chat missing from ``chats`` raises ``sqlite3.IntegrityError`` after rollback.
     """
     await conn.execute("BEGIN IMMEDIATE")
     try:
         await conn.execute(
             _UPSERT_HEARTBEAT, (chat_id, last_message_at, last_message_id)
         )
+        if count_hour is not None:
+            await conn.execute(_UPSERT_COUNT, (chat_id, count_hour))
+        await conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            await conn.rollback()
+        raise
+
+
+_PRUNE_COUNTS = "DELETE FROM chat_message_counts WHERE hour_utc < ?"
+
+
+async def prune_chat_message_counts(conn: aiosqlite.Connection, *, cutoff_hour: str) -> int:
+    """Delete hourly counts older than ``cutoff_hour`` and return the row count (D-80).
+
+    The comparison is strict: a row whose ``hour_utc`` equals the cutoff is kept. The caller
+    holds the write lock.
+    """
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        cur = await conn.execute(_PRUNE_COUNTS, (cutoff_hour,))
+        pruned = cur.rowcount
+        await conn.commit()
+        return pruned
+    except BaseException:
+        if conn.in_transaction:
+            await conn.rollback()
+        raise
+
+
+_SELECT_STATE = "SELECT value FROM service_state WHERE key = ?"
+_UPSERT_STATE = (
+    "INSERT INTO service_state (key, value) VALUES (?, ?) "
+    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+)
+
+
+async def get_service_state(conn: aiosqlite.Connection, key: str) -> str | None:
+    """Return the ``service_state`` value stored under ``key``, or ``None``. Read-only."""
+    async with conn.execute(_SELECT_STATE, (key,)) as cur:
+        row = await cur.fetchone()
+    return None if row is None else str(row[0])
+
+
+async def set_service_state(conn: aiosqlite.Connection, key: str, value: str) -> None:
+    """Store ``value`` under ``key`` in its own ``BEGIN IMMEDIATE`` transaction.
+
+    Shared by the silence monitor and the digest. The caller holds the write lock.
+    """
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        await conn.execute(_UPSERT_STATE, (key, value))
         await conn.commit()
     except BaseException:
         if conn.in_transaction:
